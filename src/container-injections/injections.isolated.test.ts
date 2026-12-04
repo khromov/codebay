@@ -10,8 +10,10 @@ import {
 	statSync,
 	writeFileSync
 } from 'node:fs';
+import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Writable } from 'node:stream';
 
 /**
  * These suites drive container-side scripts through the *host* shell as a stand-in for a container.
@@ -20,11 +22,21 @@ import { join } from 'node:path';
  * only ever execute inside a Linux container, so the coverage lives on the other runners.
  */
 const POSIX_SHELL_ONLY = process.platform === 'win32';
-import { injections, resolveInjections, resolveInjectionStages } from '../lib/injections.server.ts';
+import {
+	injections,
+	resolveInjections,
+	resolveInjectionStages,
+	type ContainerTarget
+} from '../lib/injections.server.ts';
 import { setOption } from '../lib/db.server.ts';
 import { attentionHookSettings, hasAttentionHook } from './attention-hooks.ts';
 import { restoreScript } from './claude-history.ts';
-import { collectHostSkillFiles, isAnthropicSkill, syncedSkillDir } from './claude-code-skills.ts';
+import {
+	claudeCodeSkills,
+	collectHostSkillFiles,
+	isAnthropicSkill,
+	syncedSkillDir
+} from './claude-code-skills.ts';
 import { isValid, LIVE_CREDENTIALS_TEST, tokenCredentials } from './claude-code-credentials.ts';
 import { customEndpointConfig } from './claude-code-custom.ts';
 import { gitIdentity, gitIdentityEnabled, readGitIdentity } from './git-identity.ts';
@@ -34,7 +46,11 @@ import { hostEnvVarPresence, hostEnvVarsConfig, parseHostEnvVarNames } from './h
 import { customEnvVarsConfig, customEnvVarValues, parseCustomEnvVars } from './custom-env-vars.ts';
 import { expandTilde, extractScriptPath } from './claude-statusline.ts';
 import { hostClaudeModel } from './claude-model.ts';
-import { getClaudeOutputStyle, resolveEffectiveOutputStyle } from './claude-output-style.ts';
+import {
+	claudeOutputStyle,
+	getClaudeOutputStyle,
+	resolveEffectiveOutputStyle
+} from './claude-output-style.ts';
 import { NO_COAUTHOR_SETTINGS } from './claude-no-coauthor.ts';
 import { claudeTrustConfig, CLAUDE_TRUST_SETTINGS } from './claude-trust.ts';
 import { homedir } from 'node:os';
@@ -2014,5 +2030,92 @@ describe('claude-code-skills synced-skill exclusion', () => {
 		expect(isAnthropicSkill({ source: 'anthropic-example' })).toBe(true);
 		expect(isAnthropicSkill({ source: 'org' })).toBe(false);
 		expect(isAnthropicSkill({})).toBe(false);
+	});
+});
+
+describe.skipIf(POSIX_SHELL_ONLY)('host filenames copied into the container stay literal', () => {
+	const g = globalThis as unknown as { __codebayDocker?: Promise<unknown> };
+	let host: string;
+	let container: string;
+	let cwd: string;
+
+	/** A dockerode stand-in that runs each exec's script in host bash, with the container's Claude dir pointed at `container`. */
+	function localBashDocker() {
+		return {
+			getContainer: () => ({
+				exec: async (opts: { Cmd: string[]; Env?: string[] }) => {
+					const env: Record<string, string> = { CLAUDE_CONFIG_DIR: container };
+					for (const e of opts.Env ?? [])
+						env[e.slice(0, e.indexOf('='))] = e.slice(e.indexOf('=') + 1);
+					// No login profile, so a developer's own CLAUDE_CONFIG_DIR export can't redirect writes into their real config.
+					const cmd = ['bash', '--noprofile', '--norc', '-c', ...opts.Cmd.slice(2)];
+					const res = Bun.spawnSync(cmd, { cwd, env: { ...process.env, ...env } });
+					const stream = new EventEmitter();
+					return {
+						start: async () => {
+							setTimeout(() => stream.emit('end'), 0);
+							return stream;
+						},
+						modem: {
+							demuxStream: (_s: unknown, out: Writable, err: Writable) => {
+								out.write(res.stdout);
+								err.write(res.stderr);
+							}
+						},
+						inspect: async () => ({ ExitCode: res.exitCode })
+					};
+				}
+			})
+		};
+	}
+
+	const target = { containerId: 'c', instance: {} } as ContainerTarget;
+	// Each name would run a command if it reached the shell as code rather than data.
+	const HOSTILE = ['$(touch dollar)', '`touch tick`', 'q"uo\\te\'s $HOME'];
+
+	beforeEach(() => {
+		host = mkdtempSync(join(tmpdir(), 'codebay-host-claude-'));
+		container = mkdtempSync(join(tmpdir(), 'codebay-container-claude-'));
+		cwd = mkdtempSync(join(tmpdir(), 'codebay-exec-cwd-'));
+		setOption('claude_config_dir', host);
+		g.__codebayDocker = Promise.resolve(localBashDocker());
+	});
+
+	afterEach(() => {
+		g.__codebayDocker = undefined;
+		setOption('claude_config_dir', '');
+		setOption('claude_output_style', 'default');
+		for (const d of [host, container, cwd]) rmSync(d, { recursive: true, force: true });
+	});
+
+	const ranNothing = () => {
+		expect(existsSync(join(cwd, 'dollar'))).toBe(false);
+		expect(existsSync(join(cwd, 'tick'))).toBe(false);
+	};
+
+	test('skill paths are written verbatim and never executed', async () => {
+		for (const name of HOSTILE) {
+			mkdirSync(join(host, 'skills', name), { recursive: true });
+			writeFileSync(join(host, 'skills', name, 'SKILL.md'), `# ${name}`);
+		}
+		const logs: string[] = [];
+		await claudeCodeSkills.apply(target, (m) => logs.push(m));
+		ranNothing();
+		for (const name of HOSTILE) {
+			expect(readFileSync(join(container, 'skills', name, 'SKILL.md'), 'utf8')).toBe(`# ${name}`);
+		}
+		expect(logs.join('')).toContain('✓ Global skills & CLAUDE.md injected');
+	});
+
+	test('output-style filenames are written verbatim and never executed', async () => {
+		mkdirSync(join(host, 'output-styles'));
+		for (const name of HOSTILE) writeFileSync(join(host, 'output-styles', `${name}.md`), name);
+		writeFileSync(join(host, 'settings.json'), JSON.stringify({ outputStyle: 'Mine' }));
+		setOption('claude_output_style', 'default');
+		await claudeOutputStyle.apply(target, () => {});
+		ranNothing();
+		for (const name of HOSTILE) {
+			expect(readFileSync(join(container, 'output-styles', `${name}.md`), 'utf8')).toBe(name);
+		}
 	});
 });

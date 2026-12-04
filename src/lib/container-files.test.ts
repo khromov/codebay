@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -168,6 +168,59 @@ describe('writeFileScript / readFileScript', () => {
 		}
 	);
 });
+
+// Windows forbids `"` in file names and treats `\` as a separator, so these names can't exist there.
+describe.skipIf(process.platform === 'win32')(
+	'a hostile file name is data, never shell code',
+	() => {
+		// Each would run a command, or break out of the quoting, if spliced into the script as code.
+		const NAMES = [
+			'$(touch dollar)',
+			'`touch tick`',
+			'q"uo\\te\'s $HOME',
+			'sub/dir/$(touch nested)'
+		];
+
+		test('write, read, append and lines-present address the literal path and run nothing', () => {
+			runInTmp((dir) => {
+				for (const name of NAMES) {
+					const file = { dir, name };
+					const env = { ...process.env, CODEBAY_STDIN: 'body' };
+					expect(
+						Bun.spawnSync(['bash', '-c', writeFileScript(file)], { cwd: dir, env }).exitCode
+					).toBe(0);
+					expect(readFileSync(join(dir, name), 'utf8')).toBe('body');
+					const read = Bun.spawnSync(['bash', '-c', readFileScript(file)], { cwd: dir });
+					expect(parseReadScriptOutput(read.stdout.toString().trim(), name)).toEqual({
+						ok: true,
+						content: 'body'
+					});
+					Bun.spawnSync(['bash', '-c', appendLinesScript([file]), 'append-lines', 'more'], {
+						cwd: dir
+					});
+					expect(readFileSync(join(dir, name), 'utf8')).toBe('bodymore\n');
+					const present = Bun.spawnSync(['bash', '-c', linesPresentScript([file]), 'lp', 'more'], {
+						cwd: dir
+					});
+					expect(present.stdout.toString().trim()).toBe('1');
+				}
+				for (const canary of ['dollar', 'tick', 'nested']) {
+					expect(existsSync(join(dir, canary))).toBe(false);
+				}
+			});
+		});
+
+		test('the dir stays a shell expr, so `$h`-style prefixes still expand', () => {
+			runInTmp((dir) => {
+				const res = Bun.spawnSync(['bash', '-c', writeFileScript({ dir: '$D/sub', name: 'f' })], {
+					env: { ...process.env, D: dir, CODEBAY_STDIN: 'x' }
+				});
+				expect(res.exitCode).toBe(0);
+				expect(readFileSync(join(dir, 'sub/f'), 'utf8')).toBe('x');
+			});
+		});
+	}
+);
 
 describe('parseReadScriptOutput', () => {
 	test('output with no marker errors so an edit refuses to proceed', () => {
