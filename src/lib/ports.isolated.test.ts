@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { PORT_BASE, PORT_MAX } from './config.server.ts';
-import { pickBindablePort, pickFreePort } from './ports.server.ts';
+import { pickBindablePort, pickBindablePortAvoiding, pickFreePort } from './ports.server.ts';
 
 describe('pickFreePort', () => {
 	test('returns PORT_BASE when nothing is in use', () => {
@@ -53,5 +53,26 @@ describe('pickBindablePort', () => {
 		await expect(pickBindablePort([all], squatting(PORT_BASE))).rejects.toThrow(
 			'No free host ports available.'
 		);
+	});
+});
+
+describe('pickBindablePortAvoiding', () => {
+	const anyPort = async () => true;
+
+	test('skips an avoided port while another is free', async () => {
+		const avoid = new Set([PORT_BASE, PORT_BASE + 1]);
+		expect(await pickBindablePortAvoiding([], avoid, anyPort)).toEqual({
+			port: PORT_BASE + 2,
+			reused: false
+		});
+	});
+
+	test('falls back into the avoided set once nothing else is free, and says so', async () => {
+		const used = new Set<number>();
+		for (let port = PORT_BASE + 1; port <= PORT_MAX; port++) used.add(port);
+		expect(await pickBindablePortAvoiding([used], new Set([PORT_BASE]), anyPort)).toEqual({
+			port: PORT_BASE,
+			reused: true
+		});
 	});
 });

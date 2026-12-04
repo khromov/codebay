@@ -8,6 +8,7 @@ import {
 	deleteFolderHistory,
 	deleteInstanceRow,
 	getInstance,
+	getOption,
 	insertInstance,
 	setOption,
 	type InstanceRow
@@ -392,6 +393,14 @@ describe('deleteInstance', () => {
 			`rmi ${base}-features:latest`
 		]);
 		expect(getInstance(row.id)).toBeNull();
+	});
+
+	test("retires the instance's origin port so no later origin or forward inherits it", async () => {
+		fakeDeleteDocker();
+		setOption('retired_origin_ports', JSON.stringify([8990]));
+		const row = seed({ origin_port: 8991 });
+		await deleteInstance(row.id);
+		expect(JSON.parse(getOption('retired_origin_ports')!)).toEqual([8990, 8991]);
 	});
 
 	test('still removes the images of a boot that failed before recording a container', async () => {

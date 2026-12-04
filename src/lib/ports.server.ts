@@ -26,6 +26,20 @@ export async function isHostPortBindable(port: number): Promise<boolean> {
 	}
 }
 
+/** Prefers a port outside `avoid`, and falls back into it only once nothing else is free. */
+export async function pickBindablePortAvoiding(
+	usedSets: ReadonlySet<number>[],
+	avoid: ReadonlySet<number>,
+	isBindable: (port: number) => Promise<boolean>
+): Promise<{ port: number; reused: boolean }> {
+	try {
+		return { port: await pickBindablePort([...usedSets, avoid], isBindable), reused: false };
+	} catch {
+		const port = await pickBindablePort(usedSets, isBindable);
+		return { port, reused: avoid.has(port) };
+	}
+}
+
 /** Takes the probe as a parameter so the scan is testable without binding real sockets. */
 export async function pickBindablePort(
 	usedSets: ReadonlySet<number>[],

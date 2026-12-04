@@ -22,6 +22,7 @@ import {
 	getInstance,
 	getOption,
 	getRun,
+	setOption,
 	openRunFor,
 	openRuns,
 	insertForward,
@@ -82,7 +83,7 @@ import {
 } from './health.server.ts';
 import { runCapturePass, stopLogCapture, syncLogCapture } from './log-capture.server.ts';
 import { currentRunSummaries, runSummary, setRunChangeHook, stopRun } from './agent-runs.server.ts';
-import { isHostPortBindable, pickBindablePort } from './ports.server.ts';
+import { isHostPortBindable, pickBindablePortAvoiding } from './ports.server.ts';
 import { pickAvatar, pickUniqueAvatar } from '../avatars/pick.server.ts';
 import { uploadEnabled } from './uploads.server.ts';
 import type { ServerWebSocket } from 'bun';
@@ -403,7 +404,30 @@ const RESERVATION_TTL_MS = 60_000;
 const globalForPorts = globalThis as unknown as { __codebayReservedPorts?: Map<number, number> };
 const reservedPorts: Map<number, number> = (globalForPorts.__codebayReservedPorts ??= new Map());
 
-async function allocatePort(): Promise<number> {
+/**
+ * A browser keeps an origin's service workers, storage and permissions after its instance is gone,
+ * so a port that once served an editor isn't handed to another browser-facing use while any other is free.
+ */
+const RETIRED_ORIGIN_PORTS_KEY = 'retired_origin_ports';
+
+function retiredOriginPorts(): Set<number> {
+	try {
+		const ports = JSON.parse(getOption(RETIRED_ORIGIN_PORTS_KEY) ?? '[]') as unknown[];
+		return new Set(ports.filter((p): p is number => Number.isInteger(p)));
+	} catch {
+		return new Set();
+	}
+}
+
+function retireOriginPort(port: number | null): void {
+	if (!port) return;
+	const ports = retiredOriginPorts();
+	ports.add(port);
+	setOption(RETIRED_ORIGIN_PORTS_KEY, JSON.stringify([...ports]));
+}
+
+/** `browserFacing`: an instance origin or a forward, i.e. a port the user's browser will load. */
+async function allocatePort(opts: { browserFacing?: boolean } = {}): Promise<number> {
 	const dbPorts = new Set(usedPorts());
 	// A container can outlive its DB row, so ask Docker what's actually published too.
 	const dockerPorts = new Set(await hostPortsInUse());
@@ -411,10 +435,16 @@ async function allocatePort(): Promise<number> {
 	for (const [port, reservedAt] of reservedPorts) {
 		if (dbPorts.has(port) || now - reservedAt > RESERVATION_TTL_MS) reservedPorts.delete(port);
 	}
-	const port = await pickBindablePort(
+	const { port, reused } = await pickBindablePortAvoiding(
 		[dbPorts, dockerPorts, new Set(reservedPorts.keys())],
+		opts.browserFacing ? retiredOriginPorts() : new Set(),
 		isHostPortBindable
 	);
+	if (reused) {
+		console.warn(
+			`⚠ Reusing port ${port}, which once served a deleted instance's editor: every other port is taken, so the browser data that instance left on it carries over`
+		);
+	}
 	reservedPorts.set(port, now);
 	return port;
 }
@@ -428,7 +458,8 @@ async function ensureInstanceOrigin(row: InstanceRow): Promise<void> {
 	for (let attempt = 0; attempt < 3; attempt++) {
 		if (row.origin_port && listenForInstance(row.id, row.origin_port)) return;
 		const stale = row.origin_port;
-		row.origin_port = await allocatePort();
+		retireOriginPort(stale);
+		row.origin_port = await allocatePort({ browserFacing: true });
 		updateInstance(row.id, { origin_port: row.origin_port });
 		if (stale)
 			console.warn(
@@ -512,7 +543,7 @@ async function seedDeclaredPorts(row: InstanceRow): Promise<void> {
 	const existing = new Set(listForwards(row.id).map((f) => f.container_port));
 	for (const containerPort of await readDeclaredContainerPorts(row.workspace_path)) {
 		if (existing.has(containerPort)) continue;
-		const hostPort = await allocatePort();
+		const hostPort = await allocatePort({ browserFacing: true });
 		insertForward({
 			instance_id: row.id,
 			container_port: containerPort,
@@ -753,7 +784,8 @@ export async function createInstance(
 	const folderName =
 		base.toLowerCase() === basename(claudeMirrorDir(id)) ? `${base}-workspace` : base;
 	const hostPort = await allocatePort();
-	const originPort = instanceOriginMode() === 'port' ? await allocatePort() : null;
+	const originPort =
+		instanceOriginMode() === 'port' ? await allocatePort({ browserFacing: true }) : null;
 	const row: InstanceRow = {
 		id,
 		name: uniqueName(name?.trim() || base),
@@ -894,7 +926,7 @@ export async function addForwardedPort(id: string, containerPort: number): Promi
 	insertForward({
 		instance_id: id,
 		container_port: containerPort,
-		host_port: await allocatePort(),
+		host_port: await allocatePort({ browserFacing: true }),
 		created_at: Date.now()
 	});
 	triggerReconcile();
@@ -1039,6 +1071,7 @@ export async function deleteInstance(id: string): Promise<void> {
 	deleteForwards(id);
 	deleteInstanceRow(id);
 	stopListeningForInstance(id);
+	retireOriginPort(row.origin_port);
 	registry.delete(id);
 	clearAttention(id);
 	triggerReconcile();
