@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { nextProbeDelay } from './health.server.ts';
+import { nextProbeDelay, surfaceAccessible } from './health.server.ts';
 import type { InstanceHealth } from '../types.ts';
 
 function health(overrides: Partial<InstanceHealth>): InstanceHealth {
@@ -31,5 +31,29 @@ describe('nextProbeDelay', () => {
 
 	test('never probes fast while the container is down', () => {
 		expect(nextProbeDelay(health({ containerRunning: false }), false, 0)).toBe(5000);
+	});
+});
+
+describe('surfaceAccessible', () => {
+	test('treats a redirect as an answer without following it to another host', async () => {
+		let sinkHits = 0;
+		const sink = Bun.serve({
+			port: 0,
+			fetch() {
+				sinkHits++;
+				return new Response('ok');
+			}
+		});
+		const surface = Bun.serve({
+			port: 0,
+			fetch: () => Response.redirect(`http://127.0.0.1:${sink.port}/internal`, 302)
+		});
+		try {
+			expect(await surfaceAccessible(surface.port!)).toBe(true);
+			expect(sinkHits).toBe(0);
+		} finally {
+			await surface.stop(true);
+			await sink.stop(true);
+		}
 	});
 });
