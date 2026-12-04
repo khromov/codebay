@@ -104,8 +104,17 @@ export function sanitizeInstance(row: InstanceRow): Omit<InstanceRow, 'bridge_to
 	return { ...rest, avatar: effectiveAvatarName(row) };
 }
 
+/** Per-instance boot-log budget in UTF-16 code units (≤ 2 bytes each in memory), since one chunk can be any size. */
+export const LOG_BUFFER_MAX_CHARS = 4 * 1024 * 1024;
+/** Smaller than the buffer so one runaway chunk can't evict all the build output before it. */
+export const LOG_CHUNK_MAX_CHARS = 1024 * 1024;
+const LOG_BUFFER_MAX_CHUNKS = 2000;
+const LOG_DROPPED_MARKER = '[… earlier output dropped …]\n';
+
 interface LiveState {
 	logs: string[];
+	chars: number;
+	dropped: boolean;
 	subscribers: Set<(chunk: string) => void>;
 }
 
@@ -136,7 +145,7 @@ export function reconcilesFromDocker(
 function live(id: string): LiveState {
 	let state = registry.get(id);
 	if (!state) {
-		state = { logs: [], subscribers: new Set() };
+		state = { logs: [], chars: 0, dropped: false, subscribers: new Set() };
 		registry.set(id, state);
 	}
 	return state;
@@ -170,11 +179,26 @@ export function redactSecrets(text: string): string {
 	return text;
 }
 
-function appendLog(id: string, chunk: string): void {
+/** Exported for tests; everything else logs through the boot flow. */
+export function appendLog(id: string, chunk: string): void {
+	// Redact before trimming so a cut through a secret can't leave part of it behind.
 	chunk = redactSecrets(chunk);
 	const state = live(id);
+	if (chunk.length > LOG_CHUNK_MAX_CHARS) {
+		chunk = LOG_DROPPED_MARKER + chunk.slice(LOG_DROPPED_MARKER.length - LOG_CHUNK_MAX_CHARS);
+	}
+	// A slice or trim shares the buffer of the string it came from, so storing one as-is pins it whole.
+	chunk = Buffer.from(chunk).toString();
 	state.logs.push(chunk);
-	if (state.logs.length > 2000) state.logs.splice(0, state.logs.length - 2000);
+	state.chars += chunk.length;
+	let evict = 0;
+	while (state.logs.length - evict > LOG_BUFFER_MAX_CHUNKS || state.chars > LOG_BUFFER_MAX_CHARS) {
+		state.chars -= state.logs[evict++]!.length;
+	}
+	if (evict > 0) {
+		state.logs.splice(0, evict);
+		state.dropped = true;
+	}
 	// Guard each send: a client that disconnected leaves a closed stream that throws.
 	for (const sub of [...state.subscribers]) {
 		try {
@@ -190,6 +214,7 @@ export function subscribeLogs(id: string, onChunk: (chunk: string) => void): () 
 	// Materializing an entry for an unknown id would let callers grow the registry unbounded.
 	if (!registry.has(id) && !getInstance(id)) return () => {};
 	const state = live(id);
+	if (state.dropped) onChunk(LOG_DROPPED_MARKER);
 	for (const line of state.logs) onChunk(line);
 	state.subscribers.add(onChunk);
 	return () => state.subscribers.delete(onChunk);

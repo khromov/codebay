@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { heapStats } from 'bun:jsc';
 import { createHash } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import {
@@ -9,14 +10,18 @@ import {
 	type InstanceRow
 } from './db.server.ts';
 import {
+	appendLog,
 	deleteInstance,
 	invalidateSecretValues,
 	listInstances,
+	LOG_BUFFER_MAX_CHARS,
+	LOG_CHUNK_MAX_CHARS,
 	reconcilesFromDocker,
 	redactSecrets,
 	relaunchSurface,
 	sanitizeInstance,
-	startInstance
+	startInstance,
+	subscribeLogs
 } from './instances.server.ts';
 import { avatars } from '../avatars/index.ts';
 
@@ -380,5 +385,94 @@ describe('redactSecrets', () => {
 		setOption('custom_env_vars', JSON.stringify([{ name: 'SHORT', value: 'ab' }]));
 		invalidateSecretValues();
 		expect(redactSecrets('ab about grab')).toBe('ab about grab');
+	});
+});
+
+describe('boot log buffer', () => {
+	const MARKER = '[… earlier output dropped …]\n';
+
+	/** What a fresh log socket would be sent: the whole replayed buffer. */
+	function replay(id: string): string {
+		const out: string[] = [];
+		subscribeLogs(id, (chunk) => out.push(chunk))();
+		return out.join('');
+	}
+
+	afterEach(() => {
+		setOption('custom_env_vars_enabled', '0');
+		setOption('custom_env_vars', '[]');
+		invalidateSecretValues();
+	});
+
+	test('caps the buffer by size, not just chunk count, keeping the newest output', () => {
+		const { id } = seed();
+		const chunk = 'b'.repeat(64 * 1024 - 1) + '\n';
+		appendLog(id, 'first line\n');
+		for (let i = 0; i < 100; i++) appendLog(id, chunk);
+		appendLog(id, 'last line\n');
+
+		const log = replay(id);
+		expect(log.length).toBeLessThanOrEqual(LOG_BUFFER_MAX_CHARS + 100);
+		expect(log.includes('first line')).toBe(false);
+		expect(log.endsWith(chunk + 'last line\n')).toBe(true);
+	});
+
+	test('trims an oversized chunk to its tail instead of storing it whole', () => {
+		const { id } = seed();
+		appendLog(id, 'before\n');
+		appendLog(id, 'h'.repeat(20 * 1024 * 1024) + 'TAIL\n');
+
+		const live: string[] = [];
+		const unsub = subscribeLogs(id, (c) => live.push(c));
+		live.length = 0;
+		appendLog(id, 'x'.repeat(LOG_CHUNK_MAX_CHARS + 1));
+		unsub();
+
+		const replayed: string[] = [];
+		subscribeLogs(id, (c) => replayed.push(c))();
+		const log = replayed.join('');
+		expect(log.length).toBeLessThanOrEqual(LOG_BUFFER_MAX_CHARS);
+		expect(log.startsWith('before\n')).toBe(true);
+		expect(log.includes(`${MARKER}${'h'.repeat(1000)}`)).toBe(true);
+		expect(log.includes('h'.repeat(1000) + 'TAIL\n')).toBe(true);
+		// A live viewer gets exactly what a later replay will, not the untrimmed chunk.
+		expect(live).toHaveLength(1);
+		expect(live[0]!.length).toBe(LOG_CHUNK_MAX_CHARS);
+		expect(live[0]).toBe(replayed.at(-1)!);
+	});
+
+	test('marks the replay once whole chunks have been evicted, not before', () => {
+		const { id } = seed();
+		appendLog(id, 'short\n');
+		appendLog(id, 'z'.repeat(LOG_CHUNK_MAX_CHARS + 1));
+		expect(replay(id).startsWith('short\n')).toBe(true);
+		for (let i = 0; i < 4; i++) appendLog(id, 'z'.repeat(LOG_CHUNK_MAX_CHARS));
+		expect(replay(id).startsWith(MARKER)).toBe(true);
+		expect(replay(id).includes('short\n')).toBe(false);
+	});
+
+	test('redacts before trimming, so a cut through a secret leaves none of it behind', () => {
+		const secret = 'supersecretvalue';
+		setOption('custom_env_vars_enabled', '1');
+		setOption('custom_env_vars', JSON.stringify([{ name: 'TOKEN', value: secret }]));
+		invalidateSecretValues();
+		const { id } = seed();
+		// Puts the trim boundary in the middle of the secret: only "etvalue" would survive a trim-first.
+		const tail = 'y'.repeat(LOG_CHUNK_MAX_CHARS - 'etvalue'.length);
+		appendLog(id, 'x'.repeat(1000) + secret + tail);
+
+		expect(replay(id).includes('etvalue')).toBe(false);
+	});
+
+	test('a stored tail does not keep the huge string it was cut from alive', () => {
+		const { id } = seed();
+		Bun.gc(true);
+		const before = heapStats().heapSize;
+		for (let i = 0; i < 8; i++) {
+			appendLog(id, `${i}`.repeat(16 * 1024 * 1024));
+		}
+		Bun.gc(true);
+		// Pinned parents would hold ~4 × 16 MiB here; detached tails hold ~4 MiB.
+		expect(heapStats().heapSize - before).toBeLessThan(32 * 1024 * 1024);
 	});
 });
