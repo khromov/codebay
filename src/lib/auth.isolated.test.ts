@@ -4,7 +4,7 @@ import * as config from './config.server.ts';
 import { basicAuth, wsUpgradeAllowed } from './auth.server.ts';
 import { PROXY_PREFIX, proxyRoutes } from './proxy.server.ts';
 
-const HOST = 'codebay.test';
+const HOST = 'localhost';
 const ORIGIN = `http://${HOST}`;
 const PASSWORD = 'hunter2';
 
@@ -15,8 +15,11 @@ const PASSWORD = 'hunter2';
  * why re-mocking works on the already-imported module above.
  */
 const realConfig = { ...config };
+function setConfig(overrides: Partial<typeof realConfig>): void {
+	mock.module('./config.server.ts', () => ({ ...realConfig, ...overrides }));
+}
 function setPassword(password: string): void {
-	mock.module('./config.server.ts', () => ({ ...realConfig, BASIC_AUTH_PASSWORD: password }));
+	setConfig({ BASIC_AUTH_PASSWORD: password });
 }
 
 interface ReqOpts {
@@ -28,10 +31,13 @@ interface ReqOpts {
 	username?: string;
 	upgrade?: boolean;
 	csrf?: boolean;
+	/** The `Host` the browser addressed; defaults to the loopback name. */
+	host?: string;
 }
 
 function request(path: string, o: ReqOpts = {}): Request {
-	const headers = new Headers({ host: HOST });
+	const host = o.host ?? HOST;
+	const headers = new Headers({ host });
 	if (o.origin !== undefined) headers.set('origin', o.origin);
 	if (o.password !== undefined) {
 		headers.set('authorization', `Basic ${btoa(`${o.username ?? 'admin'}:${o.password}`)}`);
@@ -41,7 +47,7 @@ function request(path: string, o: ReqOpts = {}): Request {
 		headers.set('connection', 'Upgrade');
 	}
 	if (o.csrf) headers.set('x-codebay-request', '1');
-	return new Request(`http://${HOST}${path}`, { method: o.method ?? 'GET', headers });
+	return new Request(`http://${host}${path}`, { method: o.method ?? 'GET', headers });
 }
 
 /** `resolved` is the assertion that matters: a rejected request must never reach the route. */
@@ -138,6 +144,104 @@ describe('auth gate with no password (the local-dev default)', () => {
 	});
 });
 
+// DNS rebinding re-points an attacker's hostname at loopback after the page loads, so the browser
+// treats that page as same-origin: Origin and Host both carry the attacker's name.
+describe('DNS rebinding with no password set', () => {
+	const REBOUND = 'rebound.example:6969';
+	const reboundReq = (path: string, o: ReqOpts = {}): Request =>
+		request(path, { host: REBOUND, origin: `http://${REBOUND}`, ...o });
+	const sameOriginAt = (host: string): Request =>
+		request('/api/instances', { method: 'POST', csrf: true, host, origin: `http://${host}` });
+
+	beforeAll(() => setPassword(''));
+	afterAll(() => setPassword(''));
+
+	test('a rebound page cannot call a mutating API even with the CSRF header', async () => {
+		const { status, resolved } = await run(
+			reboundReq('/api/instances', { method: 'POST', csrf: true })
+		);
+		expect(status).toBe(403);
+		expect(resolved).toBe(false);
+	});
+
+	test('a rebound page cannot read a GET API or a page', async () => {
+		for (const path of ['/api/browse', '/settings', PROXY_HTTP]) {
+			const { status, resolved } = await run(reboundReq(path));
+			expect(status).toBe(403);
+			expect(resolved).toBe(false);
+		}
+	});
+
+	test('a rebound page cannot open the terminal WebSocket through the proxy', async () => {
+		const { status, resolved } = await run(reboundReq(TERMINAL_WS, { upgrade: true }));
+		expect(status).toBe(403);
+		expect(resolved).toBe(false);
+	});
+
+	test('a rebound page cannot open a Mochi.ws stream', () => {
+		expect(wsUpgradeAllowed(reboundReq('/api/stream', { upgrade: true }))).toBe(false);
+	});
+
+	test('the rejection names the setting that fixes a legitimate hostname', async () => {
+		const { res } = await run(reboundReq('/'));
+		expect(await res.text()).toContain('PUBLIC_ORIGIN');
+	});
+
+	test('loopback names and IP literals still pass, whatever the port', async () => {
+		for (const host of [
+			'localhost:6969',
+			'127.0.0.1:6969',
+			'[::1]:6969',
+			'codebay.localhost:8049',
+			'192.168.1.50:6969'
+		]) {
+			expect((await run(sameOriginAt(host))).resolved).toBe(true);
+		}
+	});
+
+	test('an empty or unparseable Host is refused', async () => {
+		for (const host of ['', 'local host', '[::1']) {
+			const headers = { host, 'x-codebay-request': '1' };
+			const req = new Request(`${ORIGIN}/api/instances`, { method: 'POST', headers });
+			expect((await run(req)).resolved).toBe(false);
+		}
+	});
+
+	test('a name that only looks like loopback is still refused', async () => {
+		for (const host of ['localhost.rebound.example', '127.0.0.1.rebound.example', 'localhostx']) {
+			expect((await run(sameOriginAt(host))).resolved).toBe(false);
+		}
+	});
+
+	test('a hostname named by PUBLIC_ORIGIN or TRUSTED_ORIGINS passes', async () => {
+		setConfig({
+			BASIC_AUTH_PASSWORD: '',
+			PUBLIC_ORIGIN: 'https://codebay.example.com',
+			TRUSTED_ORIGINS: ['http://devbox.lan:6969', 'not a url']
+		});
+		expect((await run(sameOriginAt('codebay.example.com'))).resolved).toBe(true);
+		expect((await run(sameOriginAt('devbox.lan:6969'))).resolved).toBe(true);
+		expect((await run(sameOriginAt('rebound.example'))).resolved).toBe(false);
+		expect(
+			wsUpgradeAllowed(
+				request('/api/stream', {
+					upgrade: true,
+					host: 'devbox.lan:6969',
+					origin: 'http://devbox.lan:6969'
+				})
+			)
+		).toBe(true);
+	});
+
+	// Containers reach the bridge (and agents reach /mcp) at `host.docker.internal`; both carry a token.
+	test('token-authenticated paths are not subject to the Host check', async () => {
+		for (const path of ['/api/bridge/attention', '/mcp']) {
+			const req = request(path, { method: 'POST', host: 'host.docker.internal:6969' });
+			expect((await run(req)).resolved).toBe(true);
+		}
+	});
+});
+
 describe('auth gate with a password set', () => {
 	beforeAll(() => setPassword(PASSWORD));
 
@@ -200,6 +304,14 @@ describe('auth gate with a password set', () => {
 				request('/api/stream', { origin: ORIGIN, upgrade: true, password: PASSWORD })
 			)
 		).toBe(true);
+	});
+
+	test('a foreign Host is left to the password gate rather than refused outright', async () => {
+		const host = 'rebound.example:6969';
+		const origin = `http://${host}`;
+		expect((await run(request(PROXY_HTTP, { host, origin }))).status).toBe(401);
+		const authed = await run(request(PROXY_HTTP, { host, origin, password: PASSWORD }));
+		expect(authed.resolved).toBe(true);
 	});
 
 	test('the container bridge stays reachable without the app password', async () => {
