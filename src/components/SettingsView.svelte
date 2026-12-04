@@ -12,6 +12,7 @@
 	import Upload from '@lucide/svelte/icons/upload';
 	import FolderMinus from '@lucide/svelte/icons/folder-minus';
 	import FolderCog from '@lucide/svelte/icons/folder-cog';
+	import GitFork from '@lucide/svelte/icons/git-fork';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
 	import Hammer from '@lucide/svelte/icons/hammer';
 	import KeyRound from '@lucide/svelte/icons/key-round';
@@ -75,6 +76,7 @@
 		copyIgnorePatterns,
 		builtinCopyIgnore,
 		claudeConfigDir,
+		githubExtraHosts,
 		mcpEnabled,
 		mcpToken,
 		mcpUrl,
@@ -122,6 +124,7 @@
 		copyIgnorePatterns: string;
 		builtinCopyIgnore: string;
 		claudeConfigDir: string;
+		githubExtraHosts: string;
 		mcpEnabled: boolean;
 		mcpToken: string;
 		mcpUrl: string;
@@ -399,6 +402,23 @@
 		flushSync(() => (copyIgnore = builtinCopyIgnore));
 		copyIgnoreFormEl?.requestSubmit();
 	}
+
+	// Blank means "only github.com and the host each sandbox was cloned from".
+	// svelte-ignore state_referenced_locally
+	let ghHosts = $state(githubExtraHosts);
+	let savingGhHosts = $state(false);
+	let ghHostsError = $state<string | null>(null);
+	let ghHostsSaved = $state(false);
+
+	const ghHostsOpts = saveOpts<{ hosts: string }>({
+		setSaving: (v) => (savingGhHosts = v),
+		setError: (v) => (ghHostsError = v),
+		setMsg: (v) => (ghHostsSaved = !!v),
+		onSuccess: (data) => {
+			ghHosts = data?.hosts ?? ghHosts;
+			ghHostsSaved = true;
+		}
+	});
 
 	// Blank means "use ~/.claude" — the host dir the Claude config injections read from.
 	// svelte-ignore state_referenced_locally
@@ -1374,6 +1394,46 @@
 				{#if claudeDirError}
 					<div class="msg error">{claudeDirError}</div>
 				{:else if claudeDirSaved}
+					<div class="msg ok">Saved.</div>
+				{/if}
+			</form>
+		</section>
+
+		<section class="card">
+			<form
+				class="row image-row"
+				method="POST"
+				action="?/githubExtraHosts"
+				{@attach enhance(ghHostsOpts)}
+			>
+				<div class="label">
+					<GitFork size={20} />
+					<div class="text">
+						<div class="name">GitHub hosts</div>
+						<div class="desc">
+							Each instance gets your GitHub CLI token for github.com and for the host it was cloned
+							from. List any other <code>gh</code>-logged-in hosts (comma-separated, e.g. a GitHub
+							Enterprise server) whose token every instance should also get. Takes effect for
+							instances created or rebuilt from now on.
+						</div>
+					</div>
+				</div>
+				<div class="image-controls">
+					<input
+						type="text"
+						name="hosts"
+						class="image-input"
+						bind:value={ghHosts}
+						spellcheck="false"
+						autocapitalize="off"
+						autocorrect="off"
+						placeholder="ghe.example.com"
+					/>
+					<Button type="submit" disabled={savingGhHosts}>Save</Button>
+				</div>
+				{#if ghHostsError}
+					<div class="msg error">{ghHostsError}</div>
+				{:else if ghHostsSaved}
 					<div class="msg ok">Saved.</div>
 				{/if}
 			</form>

@@ -29,7 +29,7 @@ import { isValid, LIVE_CREDENTIALS_TEST, tokenCredentials } from './claude-code-
 import { customEndpointConfig } from './claude-code-custom.ts';
 import { gitIdentity, gitIdentityEnabled, readGitIdentity } from './git-identity.ts';
 import { manualModelConfig } from './claude-code-models.ts';
-import { ghHostBlock, parseGhHosts } from './github-credentials.ts';
+import { ghHostBlock, parseGhExtraHosts, parseGhHosts } from './github-credentials.ts';
 import { hostEnvVarPresence, hostEnvVarsConfig, parseHostEnvVarNames } from './host-env-vars.ts';
 import { customEnvVarsConfig, customEnvVarValues, parseCustomEnvVars } from './custom-env-vars.ts';
 import { expandTilde, extractScriptPath } from './claude-statusline.ts';
@@ -1461,6 +1461,87 @@ describe('ghHostBlock', () => {
 		const block = ghHostBlock(raw, 'schibsted.ghe.com')!;
 		expect(block).toContain('oauth_token: gho_def');
 		expect(block).toContain('git_protocol: ssh');
+	});
+});
+
+/**
+ * Runs the gh injection's `apply()` in a child Bun, because `gh` is spawned without an `env` and Bun
+ * then resolves it against the startup PATH; dockerode is stubbed to record the hosts.yml it carries.
+ */
+function injectedGhHosts(cases: { source: string; extra?: string }[]): string[][] {
+	const root = mkdtempSync(join(tmpdir(), 'codebay-gh-scope-'));
+	try {
+		mkdirSync(join(root, 'bin'));
+		// Answers for any hostname, like the real `gh` once it holds a token per host.
+		writeFileSync(join(root, 'bin', 'gh'), '#!/bin/sh\necho "tok-$4"\n');
+		chmodSync(join(root, 'bin', 'gh'), 0o755);
+		writeFileSync(
+			join(root, 'hosts.yml'),
+			['github.com', 'ghe.corp.example', 'ghe.other.example']
+				.map((h) => `${h}:\n    user: u\n`)
+				.join('')
+		);
+		const lib = (f: string) => JSON.stringify(join(import.meta.dir, f));
+		const script = `
+			const { PassThrough } = await import('node:stream');
+			let body = '';
+			globalThis.__codebayDocker = Promise.resolve({ getContainer: () => ({ exec: async (o) => {
+				if (o.Cmd.includes('gh-inject')) body = o.Env[0].slice(o.Env[0].indexOf('=') + 1);
+				const s = new PassThrough();
+				return { start: async () => (setTimeout(() => s.end(), 0), s.resume()),
+					modem: { demuxStream() {} }, inspect: async () => ({ ExitCode: 0 }) };
+			} }) });
+			const { setOption } = await import(${lib('../lib/db.server.ts')});
+			const { githubCredentials } = await import(${lib('github-credentials.ts')});
+			const out = [];
+			for (const c of JSON.parse(process.env.CASES)) {
+				setOption('github_extra_hosts', c.extra ?? '');
+				body = '';
+				await githubCredentials.apply({ containerId: 'c', instance: { source_path: c.source } }, () => {});
+				out.push([...body.matchAll(/^(\\S+):$/gm)].map((m) => m[1]));
+			}
+			console.log(JSON.stringify(out));`;
+		const res = Bun.spawnSync([process.execPath, '-e', script], {
+			cwd: root,
+			env: {
+				...process.env,
+				PATH: `${join(root, 'bin')}:${process.env.PATH}`,
+				GH_CONFIG_DIR: root,
+				DATA_DIR: join(root, 'data'),
+				CODEBAY_GITHUB_TOKEN: '',
+				CASES: JSON.stringify(cases)
+			}
+		});
+		expect(res.stderr.toString()).toBe('');
+		return JSON.parse(res.stdout.toString().trim().split('\n').pop()!);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}
+
+describe('parseGhExtraHosts', () => {
+	test('splits on commas or whitespace, lowercases and dedupes', () => {
+		expect(parseGhExtraHosts(' GHE.a.example, ghe.b.example  ghe.a.example,')).toEqual([
+			'ghe.a.example',
+			'ghe.b.example'
+		]);
+		expect(parseGhExtraHosts(null)).toEqual([]);
+	});
+});
+
+describe.skipIf(POSIX_SHELL_ONLY)('github-credentials host scope', () => {
+	test('a sandbox gets github.com, its own clone host and the allowlist, not every gh host', () => {
+		expect(
+			injectedGhHosts([
+				{ source: 'https://github.com/o/r' },
+				{ source: 'git@GHE.corp.example:o/r.git' },
+				{ source: '/home/me/project', extra: 'GHE.other.example' }
+			])
+		).toEqual([
+			['github.com'],
+			['github.com', 'ghe.corp.example'],
+			['github.com', 'ghe.other.example']
+		]);
 	});
 });
 
