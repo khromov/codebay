@@ -2,7 +2,7 @@ import { checkPresence, execInContainer, type ExecTarget } from './exec.server.t
 
 /**
  * A file inside a container, addressed by a shell expr for its dir (`$h` = the exec user's home) + name.
- * Every field is interpolated into a bash script, so callers must pass literal, trusted values only.
+ * `dir` and `mode` are interpolated into a bash script, so they must be literal, trusted values; `name` is quoted.
  */
 export interface ContainerFile {
 	/** Shell expr for the containing dir; `$h` is bound to the resolved home. Defaults to `$h`. */
@@ -15,7 +15,9 @@ export interface ContainerFile {
 /** Resolves the exec user's home the same way every injection historically has. */
 export const HOME_PRELUDE = 'h=$(eval echo ~$(id -un)); ';
 
-const filePath = (file: ContainerFile): string => `${file.dir ?? '$h'}/${file.name}`;
+/** One shell word: `dir` stays expandable, while `name` — which can be a host filename — is single-quoted data. */
+const filePath = (file: ContainerFile): string =>
+	`"${file.dir ?? '$h'}/"${shellSingleQuote(file.name)}`;
 
 /** The two rc files either shell may open, so an interactive-shell tweak must reach both. */
 export const SHELL_RC_FILES: ContainerFile[] = [{ name: '.bashrc' }, { name: '.zshrc' }];
@@ -26,7 +28,7 @@ const READ_MARKER = '__CODEBAY_READ__';
 export function readFileScript(file: ContainerFile): string {
 	// A status char follows the marker: A(bsent), O(k)+content, E (exists but unreadable).
 	return (
-		`${HOME_PRELUDE}f="${filePath(file)}"; ` +
+		`${HOME_PRELUDE}f=${filePath(file)}; ` +
 		`if [ ! -e "$f" ]; then printf '%sA' '${READ_MARKER}'; ` +
 		`elif c=$(cat "$f" 2>/dev/null); then printf '%sO%s' '${READ_MARKER}' "$c"; ` +
 		`else printf '%sE' '${READ_MARKER}'; fi`
@@ -49,7 +51,7 @@ export function writeFileScript(file: ContainerFile): string {
 	const mode = file.mode ?? '644';
 	// `set -e` so a partial write can't exit 0 and get reported as a success.
 	return (
-		`set -e; ${HOME_PRELUDE}f="${filePath(file)}"; mkdir -p "$(dirname "$f")"; ` +
+		`set -e; ${HOME_PRELUDE}f=${filePath(file)}; mkdir -p "$(dirname "$f")"; ` +
 		`printf '%s' "$CODEBAY_STDIN" > "$f"; chmod ${mode} "$f"`
 	);
 }
@@ -58,17 +60,17 @@ export function writeFileScript(file: ContainerFile): string {
 export function writeBase64FileScript(file: ContainerFile): string {
 	const mode = file.mode ?? '644';
 	return (
-		`set -e; ${HOME_PRELUDE}f="${filePath(file)}"; mkdir -p "$(dirname "$f")"; ` +
+		`set -e; ${HOME_PRELUDE}f=${filePath(file)}; mkdir -p "$(dirname "$f")"; ` +
 		`printf '%s' "$CODEBAY_STDIN" | base64 -d > "$f"; chmod ${mode} "$f"`
 	);
 }
 
-/** Single-quotes a value for a sourced shell file so whatever it contains stays literal. */
+/** Single-quotes a value for a script or sourced shell file so whatever it contains stays literal. */
 export const shellSingleQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
 /** Lines arrive as `$@` so none is interpolated into the loop body; each file gets a `grep -qF` guard. */
 export function appendLinesScript(files: ContainerFile[]): string {
-	const paths = files.map((f) => `"${filePath(f)}"`).join(' ');
+	const paths = files.map(filePath).join(' ');
 	// `set -e` so a failed append (readonly fs, perms) can't exit 0 and get reported as a success.
 	return (
 		`set -e; ${HOME_PRELUDE}for line in "$@"; do ` +
@@ -136,7 +138,7 @@ export async function appendLinesIfAbsent(
 
 /** A line counts as present when any listed file carries it — the either-rc-file check the injections have always used. */
 export function linesPresentScript(files: ContainerFile[]): string {
-	const greps = files.map((f) => `grep -qF "$line" "${filePath(f)}" 2>/dev/null`).join(' || ');
+	const greps = files.map((f) => `grep -qF "$line" ${filePath(f)} 2>/dev/null`).join(' || ');
 	return `${HOME_PRELUDE}for line in "$@"; do ${greps} || { echo 0; exit 0; }; done; echo 1`;
 }
 
@@ -153,7 +155,7 @@ export function linesPresent(
 export function containerFileExists(target: ExecTarget, file: ContainerFile): Promise<boolean> {
 	return checkPresence(
 		target,
-		`${HOME_PRELUDE}f="${filePath(file)}"; [ -s "$f" ] && echo 1 || echo 0`
+		`${HOME_PRELUDE}f=${filePath(file)}; [ -s "$f" ] && echo 1 || echo 0`
 	);
 }
 
