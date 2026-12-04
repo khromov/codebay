@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { binShim, devcontainerBin } from './config.server.ts';
+import { binShim, devcontainerBin, dockerEnv } from './config.server.ts';
 import { spawnCapture } from './spawn.server.ts';
 
 const WINDOWS = process.platform === 'win32';
@@ -43,5 +43,27 @@ describe('devcontainerBin', () => {
 	test('resolves to an argv that actually runs the CLI', async () => {
 		const version = await spawnCapture([...devcontainerBin(), '--version']);
 		expect(version).toMatch(/^\d+\.\d+\.\d+/);
+	});
+});
+
+describe('dockerEnv', () => {
+	test("never hands the manager's own secrets to the devcontainer CLI", () => {
+		const saved = {
+			MOCHI_KEY: process.env.MOCHI_KEY,
+			BASIC_AUTH_PASSWORD: process.env.BASIC_AUTH_PASSWORD
+		};
+		process.env.MOCHI_KEY = 'mochi-key';
+		process.env.BASIC_AUTH_PASSWORD = 'hunter2';
+		try {
+			const env = dockerEnv();
+			expect(env.MOCHI_KEY).toBeUndefined();
+			expect(env.BASIC_AUTH_PASSWORD).toBeUndefined();
+			expect(env.PATH).toBe(process.env.PATH);
+		} finally {
+			for (const [k, v] of Object.entries(saved)) {
+				if (v === undefined) delete process.env[k];
+				else process.env[k] = v;
+			}
+		}
 	});
 });

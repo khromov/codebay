@@ -135,9 +135,15 @@ export function parseCopyIgnore(raw: string): Set<string> {
 /** When unset, the docker/devcontainer CLIs resolve the current Docker context themselves. */
 export const DOCKER_HOST = process.env.DOCKER_HOST?.trim() || '';
 
+/** The CLI expands a project's `${localEnv:…}`, and the project file is writable from inside its container. */
+const MANAGER_ONLY_ENV = ['MOCHI_KEY', 'BASIC_AUTH_PASSWORD'];
+
 /** Keeps spawned `docker`/`devcontainer` processes pointed at the same daemon we use. */
 export function dockerEnv(): Record<string, string | undefined> {
-	return DOCKER_HOST ? { ...process.env, DOCKER_HOST } : process.env;
+	const env: Record<string, string | undefined> = { ...process.env };
+	if (DOCKER_HOST) env.DOCKER_HOST = DOCKER_HOST;
+	for (const name of MANAGER_ONLY_ENV) delete env[name];
+	return env;
 }
 
 /**
