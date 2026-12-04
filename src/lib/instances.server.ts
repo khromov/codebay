@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import {
 	claudeMirrorDir,
 	CODE_SERVER_PORT,
@@ -667,11 +667,15 @@ export async function createInstance(
 		await assertDir(source);
 	}
 	const id = crypto.randomUUID();
-	const folderName = parsedRepo?.repo || basename(source) || 'workspace';
+	// Resolved first, since `basename('/a/..')` is `..`, which `join` collapses onto the instances root.
+	const base = parsedRepo?.repo || basename(resolve(source)) || 'workspace';
+	// A sibling of the history mirror, so a `claude` folder (any case, for macOS) would *be* the mirror.
+	const folderName =
+		base.toLowerCase() === basename(claudeMirrorDir(id)) ? `${base}-workspace` : base;
 	const hostPort = await allocatePort();
 	const row: InstanceRow = {
 		id,
-		name: uniqueName(name?.trim() || folderName),
+		name: uniqueName(name?.trim() || base),
 		source_path: source,
 		workspace_path: join(INSTANCES_DIR, id, folderName),
 		host_port: hostPort,
