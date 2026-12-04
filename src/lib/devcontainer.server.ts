@@ -1,5 +1,5 @@
 import { chmod, cp, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { INSTALL_SCRIPT as TMUX_INSTALL_SCRIPT } from '../container-injections/tmux.ts';
@@ -25,7 +25,12 @@ import {
 import { spawnCapture } from './spawn.server.ts';
 import { isTrackedFile, restoreTrackedFile } from './git.server.ts';
 import { getOption, type InstanceMode } from './db.server.ts';
-import { claudePermissionFlags, type ClaudePermissionMode, type PortForward } from '../types.ts';
+import {
+	ALLOW_INITIALIZE_COMMAND_LABEL,
+	claudePermissionFlags,
+	type ClaudePermissionMode,
+	type PortForward
+} from '../types.ts';
 
 const CODE_SERVER_FEATURE = 'ghcr.io/coder/devcontainer-features/code-server:1';
 
@@ -599,6 +604,41 @@ export async function readDeclaredContainerPorts(workspaceDir: string): Promise<
 /** Maps `host.docker.internal` to the host so the in-container attention bridge resolves. */
 const HOST_GATEWAY_ARG = '--add-host=host.docker.internal:host-gateway';
 
+/** Off by default: the CLI runs a project's initializeCommand on the Codebay host, outside the sandbox. */
+export const ALLOW_INITIALIZE_COMMAND_OPTION = 'advanced_allow_initialize_command';
+
+/** What the boot log and the MCP descriptor name, so a user can find the toggle. */
+export const ALLOW_INITIALIZE_COMMAND_SETTING = `Settings → Advanced → "${ALLOW_INITIALIZE_COMMAND_LABEL}"`;
+
+export function initializeCommandAllowed(): boolean {
+	return getOption(ALLOW_INITIALIZE_COMMAND_OPTION) === '1';
+}
+
+function parseProjectConfig(path: string, raw: string): DevcontainerConfig {
+	let config: unknown;
+	try {
+		config = JSON.parse(stripJsonc(raw));
+	} catch (err) {
+		throw new Error(
+			`Could not parse existing devcontainer.json at ${path}: ${(err as Error).message}`,
+			{ cause: err }
+		);
+	}
+	// The merge assigns keys onto it, which null, a primitive or an array can't take.
+	if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+		throw new Error(
+			`Could not parse existing devcontainer.json at ${path}: expected a JSON object`
+		);
+	}
+	return config as DevcontainerConfig;
+}
+
+/** Sync so a rebuild can refuse a broken config before it cancels a run or touches the old container. */
+export function validateProjectConfig(workspaceDir: string): void {
+	const canonical = findDevcontainerConfig(workspaceDir);
+	if (canonical) parseProjectConfig(canonical, readFileSync(canonical, 'utf8'));
+}
+
 /**
  * Merges the project's config (read-only) into a Codebay-owned sibling file that `devcontainer up
  * --override-config` boots from, so the project's own devcontainer.json never shows as modified in git.
@@ -611,8 +651,14 @@ export async function writeOverrideConfig(
 	mode: InstanceMode = 'ide',
 	permissionMode: ClaudePermissionMode = 'default',
 	envVars: { name: string; value: string }[] = [],
-	claudeRestoreDir: string | null = null
-): Promise<{ imageSource: string; configPath: string | null; overrideConfigPath: string }> {
+	claudeRestoreDir: string | null = null,
+	allowInitializeCommand = false
+): Promise<{
+	imageSource: string;
+	configPath: string | null;
+	overrideConfigPath: string;
+	initializeCommand: unknown;
+}> {
 	const isTerminal = mode === 'terminal';
 	const canonical = findDevcontainerConfig(workspaceDir);
 	const target = overrideConfigPath(workspaceDir, canonical);
@@ -623,14 +669,7 @@ export async function writeOverrideConfig(
 
 	if (canonical) {
 		const raw = await readFile(canonical, 'utf8');
-		try {
-			config = JSON.parse(stripJsonc(raw)) as DevcontainerConfig;
-		} catch (err) {
-			throw new Error(
-				`Could not parse existing devcontainer.json at ${canonical}: ${(err as Error).message}`,
-				{ cause: err }
-			);
-		}
+		config = parseProjectConfig(canonical, raw);
 		// A config restoreCanonicalConfig couldn't clean (injection committed, or no .git to restore
 		// from) must not feed its baked-in injections back into the merge.
 		if (raw.includes(OVERRIDE_FINGERPRINT)) stripLegacyInjections(config);
@@ -669,6 +708,11 @@ export async function writeOverrideConfig(
 				? { [claudeFeatureKey]: {} }
 				: {})
 	};
+
+	// The CLI runs initializeCommand on the Codebay host, outside the sandbox, so a cloned repo (or a
+	// container rewriting its own config before a rebuild) only gets to supply one when opted in.
+	const initializeCommand = config.initializeCommand;
+	if (!allowInitializeCommand) delete config.initializeCommand;
 
 	const servedPort = isTerminal ? TTYD_PORT : CODE_SERVER_PORT;
 	// Rendered from scratch rather than merged, so removing a forward actually drops its mapping.
@@ -734,7 +778,12 @@ export async function writeOverrideConfig(
 
 	await writeLocalGitExclude(workspaceDir);
 
-	return { imageSource, configPath: canonical, overrideConfigPath: target };
+	return {
+		imageSource,
+		configPath: canonical,
+		overrideConfigPath: target,
+		initializeCommand
+	};
 }
 
 /** Where the instance's host-side Claude mirror is mounted, for `claude-history` to restore from. */

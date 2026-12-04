@@ -47,14 +47,17 @@ import {
 } from './docker.server.ts';
 import {
 	AGENT_RUN_MARKER,
+	ALLOW_INITIALIZE_COMMAND_SETTING,
 	copyWorkspace,
 	devcontainerCliAvailable,
 	devcontainerUp,
+	initializeCommandAllowed,
 	INJECTIONS_DONE_FILE,
 	launchCommandFor,
 	readDeclaredContainerPorts,
 	restoreCanonicalConfig,
 	TERMINAL_LAUNCHED_MARKER,
+	validateProjectConfig,
 	writeOverrideConfig
 } from './devcontainer.server.ts';
 import { writeContainerFile } from './container-files.server.ts';
@@ -495,6 +498,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 				row.config_migrated = 1;
 			}
 		}
+		validateProjectConfig(row.workspace_path);
 		// On a rebuild `devcontainer up --remove-existing-container` discards the old container's
 		// ~/.claude, so drain it first; a first boot has no container_id and skips straight past.
 		if (row.container_id) {
@@ -502,6 +506,15 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 			await runCapturePass(row).catch(() => undefined);
 		}
 		await rescueHijackedPort(row);
+		// Removed before the merged config below is written, or its read-write workspace mount would let
+		// it rewrite that file before the CLI reads it. By ID, because the CLI's --remove-existing-container
+		// skips a container whose devcontainer.config_file label differs, which would keep the host port.
+		if (row.container_id && !(await removeContainerOnly(row.container_id))) {
+			appendLog(
+				row.id,
+				`⚠ Could not remove the previous container (${row.container_id.slice(0, 12)}) — if the boot fails on a busy port, remove it manually\n`
+			);
+		}
 		const forwards = listForwards(row.id).map((f) => ({
 			container_port: f.container_port,
 			host_port: f.host_port
@@ -512,33 +525,35 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		// and it has to be mounted *after* the drain above, or a rebuild would restore a stale mirror.
 		const mirrorDir = claudeMirrorDir(row.id);
 		mkdirSync(mirrorDir, { recursive: true });
-		const { imageSource, configPath, overrideConfigPath } = await writeOverrideConfig(
-			row.workspace_path,
-			row.host_port,
-			forwards,
-			defaultImage,
-			row.mode,
-			getClaudePermissionMode(),
-			customEnvVarsConfig()?.vars ?? [],
-			mirrorDir
-		);
+		const allowInitializeCommand = initializeCommandAllowed();
+		const { imageSource, configPath, overrideConfigPath, initializeCommand } =
+			await writeOverrideConfig(
+				row.workspace_path,
+				row.host_port,
+				forwards,
+				defaultImage,
+				row.mode,
+				getClaudePermissionMode(),
+				customEnvVarsConfig()?.vars ?? [],
+				mirrorDir,
+				allowInitializeCommand
+			);
 		updateInstance(row.id, { image_source: imageSource });
+		if (initializeCommand !== undefined) {
+			const shown = JSON.stringify(initializeCommand);
+			appendLog(
+				row.id,
+				allowInitializeCommand
+					? `⚠ Running the project's initializeCommand (${shown}) on the Codebay host, as allowed in ${ALLOW_INITIALIZE_COMMAND_SETTING}\n`
+					: `⚠ Skipped the project's initializeCommand (${shown}), which would run on the Codebay host rather than in the sandbox — run it yourself if the build depends on it, or allow it in ${ALLOW_INITIALIZE_COMMAND_SETTING}\n`
+			);
+		}
 
 		const noCache = opts.noCache || getOption('disable_build_cache') === '1';
 		if (noCache) appendLog(row.id, `Building without cache (--build-no-cache)\n`);
 
 		// Listed before the build re-tags these names, which leaves the old IDs unreachable by name.
 		const staleImages = await builtImages(row.workspace_path);
-		// The CLI's --remove-existing-container matches by the devcontainer.config_file label, and
-		// deliberately ignores a workspace match whose label differs — so a container left by a build
-		// that labelled itself differently would survive and keep the host port. Drop it ourselves.
-		if (row.container_id && !(await removeContainerOnly(row.container_id))) {
-			appendLog(
-				row.id,
-				`⚠ Could not remove the previous container (${row.container_id.slice(0, 12)}) — if the boot fails on a busy port, remove it manually\n`
-			);
-		}
-
 		appendLog(row.id, `Starting devcontainer…\n`);
 		const upStart = Date.now();
 		const result = await devcontainerUp(row.workspace_path, (chunk) => appendLog(row.id, chunk), {
@@ -827,6 +842,7 @@ export function rebuildInstance(id: string, opts: { noCache?: boolean } = {}): I
 	const row = getInstance(id);
 	if (!row) throw new Error('Instance not found');
 	if (inFlight.has(id)) return row; // a build is already in flight
+	validateProjectConfig(row.workspace_path);
 	// The rebuild replaces the container the run's detached process lives in, so it can never
 	// report back — fail it now rather than leaving the poller to time it out.
 	void cancelActiveRun(id, 'the sandbox was rebuilt');
@@ -847,8 +863,16 @@ export function rebuildInstance(id: string, opts: { noCache?: boolean } = {}): I
 /** Returns how many rebuilds were kicked off; each runs in the background. */
 export function rebuildRunningInstancesNoCache(): number {
 	const running = allInstances().filter((r) => r.status === 'running' && r.container_id);
-	for (const row of running) rebuildInstance(row.id, { noCache: true });
-	return running.length;
+	let started = 0;
+	for (const row of running) {
+		try {
+			rebuildInstance(row.id, { noCache: true });
+			started++;
+		} catch (err) {
+			appendLog(row.id, `\n✗ Rebuild skipped: ${(err as Error).message}\n`);
+		}
+	}
+	return started;
 }
 
 /** Single-quote a path for the shell, so a workspace folder with spaces survives the `cd`. */

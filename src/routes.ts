@@ -9,7 +9,11 @@ import {
 	type MochiRouteValue
 } from 'mochi-framework';
 import { dockerArch, dockerAvailable, pruneBuildCache } from './lib/docker.server.ts';
-import { devcontainerCliAvailable } from './lib/devcontainer.server.ts';
+import {
+	ALLOW_INITIALIZE_COMMAND_OPTION,
+	devcontainerCliAvailable,
+	initializeCommandAllowed
+} from './lib/devcontainer.server.ts';
 import { resolveInjections } from './lib/injections.server.ts';
 import {
 	DEFAULT_HAIKU_MODEL,
@@ -285,6 +289,7 @@ export const routes: Record<string, MochiRouteValue> = {
 				advancedSerialInjections: getOption('advanced_serial_injections') === '1',
 				advancedNoBuildkit: getOption('advanced_no_buildkit') === '1',
 				advancedBlockingExtInstall: getOption('advanced_blocking_ext_install') === '1',
+				advancedAllowInitializeCommand: initializeCommandAllowed(),
 				version: APP_VERSION
 			};
 		},
@@ -548,6 +553,12 @@ export const routes: Record<string, MochiRouteValue> = {
 			blockingExtInstallToggle: ({ formData }) => {
 				const enabled = onChecked(formData, 'enabled');
 				setOption('advanced_blocking_ext_install', enabled ? '1' : '0');
+				return success({ enabled });
+			},
+
+			initializeCommandToggle: ({ formData }) => {
+				const enabled = onChecked(formData, 'enabled');
+				setOption(ALLOW_INITIALIZE_COMMAND_OPTION, enabled ? '1' : '0');
 				return success({ enabled });
 			},
 

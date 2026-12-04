@@ -46,6 +46,9 @@ export interface AgentRunSummary {
 	is_error: boolean;
 }
 
+/** Shared so the Settings row and the boot-log hint that points at it can't drift apart. */
+export const ALLOW_INITIALIZE_COMMAND_LABEL = 'Run project initializeCommand on the host';
+
 /** `'ide'` serves full code-server; `'terminal'` serves only ttyd + Claude Code. */
 export type InstanceMode = 'ide' | 'terminal';
 
