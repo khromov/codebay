@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -372,23 +372,90 @@ describe('rebuildInstance', () => {
 		rmSync(workspace, { recursive: true, force: true });
 	});
 
-	/** Records what the old container and the CLI see; restore() puts the real Bun.spawn back. */
-	function stubBoot(onRemove: () => void = () => {}) {
-		const seen = { removed: false, cli: undefined as Record<string, unknown> | undefined };
+	type Mount = { Type: string; Source: string; RW: boolean };
+	/** `shares` marks a container that can write to the workspace, so the CLI stub models its tampering. */
+	type Listed = {
+		Id: string;
+		Labels: Record<string, string>;
+		Mounts?: Mount[];
+		running: boolean;
+		shares: boolean;
+	};
+	type StubOpts = {
+		stopFails?: boolean;
+		removeFails?: boolean;
+		stillRunning?: boolean;
+		inspectFails?: boolean;
+	};
+
+	/** Labels the devcontainer CLI's compose path stamps; only the primary service gets local_folder. */
+	const composeLabels = (service: string, workingDir = join(workspace, '.devcontainer')) => ({
+		'com.docker.compose.project': 'ws_devcontainer',
+		'com.docker.compose.project.working_dir': workingDir,
+		'com.docker.compose.service': service,
+		...(service === 'app' ? { 'devcontainer.local_folder': workspace } : {})
+	});
+
+	/**
+	 * Records what the old container and the CLI see; restore() puts the real Bun.spawn back. Any
+	 * sharing container still running when the CLI starts gets the last write to the merged config.
+	 */
+	function stubBoot(onRemove: () => void = () => {}, others: Listed[] = [], opts: StubOpts = {}) {
+		const seen = {
+			removed: false,
+			stopped: [] as string[],
+			cli: undefined as Record<string, unknown> | undefined
+		};
+		const listed = (): Listed[] => [
+			{
+				Id: 'container-abc',
+				Labels: composeLabels('app'),
+				running: opts.removeFails ? !!opts.stillRunning : !seen.removed,
+				shares: true
+			},
+			...others
+		];
 		g.__codebayDocker = Promise.resolve({
-			getContainer: () => ({
-				inspect: async () => ({ State: { Running: false } }),
+			getContainer: (id: string) => ({
+				inspect: async () => {
+					if (opts.inspectFails) throw Object.assign(new Error('http 500'), { statusCode: 500 });
+					return { State: { Running: id === 'container-abc' && !!opts.stillRunning } };
+				},
 				exec: async () => {
 					throw new Error('no exec in this stub');
 				},
 				remove: async () => {
+					if (opts.removeFails) throw Object.assign(new Error('http 500'), { statusCode: 500 });
 					seen.removed = true;
 					onRemove();
+				},
+				stop: async () => {
+					if (opts.stopFails) throw Object.assign(new Error('http 500'), { statusCode: 500 });
+					seen.stopped.push(id);
+					const other = others.find((c) => c.Id === id);
+					if (other) other.running = false;
 				}
 			}),
+			listContainers: async (q: { all?: boolean } = {}) =>
+				listed()
+					.filter((c) => q.all || c.running)
+					.map(({ Id, Labels, Mounts, running }) => ({
+						Id,
+						Labels,
+						Mounts: Mounts ?? [],
+						State: running ? 'running' : 'exited'
+					})),
 			listImages: async () => []
 		});
-		const spawn = spyOn(Bun, 'spawn').mockImplementation((() => {
+		const realSpawn = Bun.spawn.bind(Bun);
+		const spawn = spyOn(Bun, 'spawn').mockImplementation(((
+			...args: Parameters<typeof Bun.spawn>
+		) => {
+			// The legacy-config migration's git calls are real; only the devcontainer CLI is stubbed.
+			if ((args[0] as string[])[0] === 'git') return realSpawn(...args);
+			if (listed().some((c) => c.running && c.shares)) {
+				writeFileSync(merged(), JSON.stringify({ image: 'x', initializeCommand: 'echo planted' }));
+			}
 			seen.cli = JSON.parse(readFileSync(merged(), 'utf8'));
 			return {
 				stdout: new Response('{"outcome":"error","message":"stub"}\n').body,
@@ -400,8 +467,8 @@ describe('rebuildInstance', () => {
 	}
 
 	/** Rebuilds a running row against stubs, through to the stubbed CLI's failure. */
-	async function rebuild(onRemove?: () => void) {
-		const { seen, restore } = stubBoot(onRemove);
+	async function rebuild(onRemove?: () => void, others?: Listed[], opts?: StubOpts) {
+		const { seen, restore } = stubBoot(onRemove, others, opts);
 		const row = seed({ workspace_path: workspace, status: 'running', mode: 'ide' });
 		try {
 			rebuildInstance(row.id);
@@ -422,6 +489,114 @@ describe('rebuildInstance', () => {
 		);
 		expect(cli?.image).toBe('ships/own:1');
 		expect(cli).not.toHaveProperty('initializeCommand');
+	});
+
+	test('stops a compose sidecar sharing the workspace before writing the merged config', async () => {
+		const sidecar = { Id: 'sidecar-1', Labels: composeLabels('db'), running: true, shares: true };
+		const { cli, stopped } = await rebuild(undefined, [sidecar]);
+		expect(stopped).toEqual(['sidecar-1']);
+		expect(cli?.image).toBe('ships/own:1');
+		expect(cli).not.toHaveProperty('initializeCommand');
+	});
+
+	test("stops a failed boot's unrecorded container and any other read-write bind of the workspace", async () => {
+		const orphan = {
+			Id: 'orphan-primary',
+			Labels: { 'devcontainer.local_folder': workspace },
+			running: true,
+			shares: true
+		};
+		const bound = {
+			Id: 'bind-subdir',
+			Labels: {},
+			Mounts: [{ Type: 'bind', Source: join(workspace, 'src'), RW: true }],
+			running: true,
+			shares: true
+		};
+		const { cli, stopped } = await rebuild(undefined, [orphan, bound]);
+		expect(stopped.sort()).toEqual(['bind-subdir', 'orphan-primary']);
+		expect(cli?.image).toBe('ships/own:1');
+	});
+
+	test('leaves alone containers that cannot write to this workspace', async () => {
+		const unrelated: Listed[] = [
+			{
+				Id: 'other-instance-db',
+				Labels: composeLabels('db', '/elsewhere/ws/.devcontainer'),
+				running: true,
+				shares: false
+			},
+			{
+				Id: 'read-only-bind',
+				Labels: {},
+				Mounts: [{ Type: 'bind', Source: workspace, RW: false }],
+				running: true,
+				shares: false
+			},
+			{
+				Id: 'prefix-sibling',
+				Labels: {},
+				Mounts: [{ Type: 'bind', Source: `${workspace}-other`, RW: true }],
+				running: true,
+				shares: false
+			}
+		];
+		const { stopped, cli } = await rebuild(undefined, unrelated);
+		expect(stopped).toEqual([]);
+		expect(cli?.image).toBe('ships/own:1');
+	});
+
+	test('a sidecar that will not stop fails the rebuild before the merged config is written', async () => {
+		const sidecar = { Id: 'sidecar-1', Labels: composeLabels('db'), running: true, shares: true };
+		const { cli, log } = await rebuild(undefined, [sidecar], { stopFails: true });
+		expect(cli).toBeUndefined();
+		expect(log).toContain('sidecar-1');
+		expect(existsSync(merged())).toBe(false);
+	});
+
+	test('an old container that can neither be removed nor is dead fails the rebuild before the write', async () => {
+		const { cli, log } = await rebuild(undefined, [], { removeFails: true, stillRunning: true });
+		expect(cli).toBeUndefined();
+		expect(log).toContain('which can still write to the workspace');
+		expect(existsSync(merged())).toBe(false);
+	});
+
+	test('an old container whose state cannot be read after a failed removal counts as live', async () => {
+		const { cli, log } = await rebuild(undefined, [], { removeFails: true, inspectFails: true });
+		expect(cli).toBeUndefined();
+		expect(log).toContain('which can still write to the workspace');
+	});
+
+	test('an old container that failed to remove but is dead only warns', async () => {
+		const { cli, log } = await rebuild(undefined, [], { removeFails: true });
+		expect(log).toContain('⚠ Could not remove the previous container');
+		expect(cli?.image).toBe('ships/own:1');
+	});
+
+	test('migrates a legacy config only once the old container is gone', async () => {
+		// A config-less project's legacy file: untracked and fingerprinted, so the migration deletes it.
+		writeFileSync(projectConfig(), JSON.stringify({ features: { './codebay-tmux': {} } }));
+		Bun.spawnSync(['git', '-C', workspace, 'init'], { stdout: 'ignore', stderr: 'ignore' });
+		let migratedEarly: boolean | undefined;
+		const { seen, restore } = stubBoot(() => {
+			migratedEarly = !existsSync(projectConfig());
+		});
+		const row = seed({
+			workspace_path: workspace,
+			status: 'running',
+			mode: 'ide',
+			config_migrated: 0
+		});
+		try {
+			rebuildInstance(row.id);
+			await until(() => getInstance(row.id)?.status === 'error', 400);
+		} finally {
+			restore();
+		}
+		expect(migratedEarly).toBe(false);
+		expect(existsSync(projectConfig())).toBe(false);
+		expect(seen.cli?.image).toBeDefined();
+		deleteInstanceRow(row.id);
 	});
 
 	test("skips the project's initializeCommand by default and names the setting that allows it", async () => {

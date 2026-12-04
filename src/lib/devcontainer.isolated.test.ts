@@ -1,17 +1,20 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import {
+	chmodSync,
 	mkdtempSync,
 	rmSync,
 	mkdirSync,
 	writeFileSync,
 	readFileSync,
+	readdirSync,
 	existsSync,
 	lstatSync,
 	statSync,
-	symlinkSync
+	symlinkSync,
+	truncateSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { PUBLISH_HOST } from './config.server.ts';
 import { setOption } from './db.server.ts';
 import {
@@ -1375,5 +1378,217 @@ describe('the effort the auto-launched claude starts at', () => {
 		const out = await new Response(proc.stdout).text();
 		expect(out).toContain('ARGS:--dangerously-skip-permissions --effort max\n');
 		expect(out).toContain('ARGS:--dangerously-skip-permissions\n');
+	});
+});
+
+/**
+ * The workspace is bind-mounted read-write into the sandbox, so anything in it may be a symlink the
+ * container planted. `host` stands in for the rest of the Codebay host's filesystem.
+ */
+describe('manager-side workspace writes never follow a symlink out of the workspace', () => {
+	let ws: string;
+	let host: string;
+	const victim = () => join(host, 'victim');
+	const HOST_TEXT = 'host file\n';
+
+	beforeEach(() => {
+		ws = mkdtempSync(join(tmpdir(), 'codebay-symlink-ws-'));
+		host = mkdtempSync(join(tmpdir(), 'codebay-symlink-host-'));
+		writeFileSync(victim(), HOST_TEXT);
+		chmodSync(victim(), 0o600);
+	});
+	afterEach(() => {
+		rmSync(ws, { recursive: true, force: true });
+		rmSync(host, { recursive: true, force: true });
+	});
+
+	const devcontainer = (...p: string[]) => join(ws, '.devcontainer', ...p);
+	const expectHostUntouched = () => {
+		expect(readFileSync(victim(), 'utf8')).toBe(HOST_TEXT);
+		expect(statSync(victim()).mode & 0o777).toBe(0o600);
+		expect(readdirSync(host)).toEqual(['victim']);
+	};
+
+	test.each([
+		['the nested merged config', ['.devcontainer', 'codebay.devcontainer.json'], 'nested'],
+		['the flat merged config', ['.codebay.devcontainer.json'], 'flat'],
+		['a staged feature script', ['.devcontainer', 'codebay-tmux', 'install.sh'], 'nested'],
+		['the code-server settings', ['.devcontainer', 'code-server-settings.json'], 'nested']
+	])('replaces a symlink planted at %s instead of writing through it', async (_, rel, form) => {
+		if (form === 'flat') writeFileSync(join(ws, '.devcontainer.json'), '{"image":"x"}');
+		else {
+			mkdirSync(devcontainer(), { recursive: true });
+			writeFileSync(devcontainer('devcontainer.json'), '{"image":"x"}');
+		}
+		mkdirSync(dirname(join(ws, ...rel)), { recursive: true });
+		symlinkSync(victim(), join(ws, ...rel));
+		await writeOverrideConfig(ws, 8001);
+		expectHostUntouched();
+		expect(lstatSync(join(ws, ...rel)).isFile()).toBe(true);
+	});
+
+	test('replaces a symlink planted at the terminal launcher', async () => {
+		mkdirSync(devcontainer(), { recursive: true });
+		symlinkSync(victim(), devcontainer('codebay-terminal.sh'));
+		await writeOverrideConfig(ws, 8001, [], undefined, 'terminal');
+		expectHostUntouched();
+		expect(lstatSync(devcontainer('codebay-terminal.sh')).isFile()).toBe(true);
+		expect(statSync(devcontainer('codebay-terminal.sh')).mode & 0o777).toBe(0o755);
+	});
+
+	test('refuses a .devcontainer directory that is a symlink out of the workspace', async () => {
+		symlinkSync(host, join(ws, '.devcontainer'));
+		await expect(writeOverrideConfig(ws, 8001)).rejects.toThrow('outside the workspace');
+		expectHostUntouched();
+	});
+
+	test('refuses a project config that is a symlink out of the workspace, leaking none of it', async () => {
+		writeFileSync(victim(), JSON.stringify({ image: 'x', hostSecret: 'leaked' }));
+		mkdirSync(devcontainer());
+		symlinkSync(victim(), devcontainer('devcontainer.json'));
+		expect(() => validateProjectConfig(ws)).toThrow('outside the workspace');
+		await expect(writeOverrideConfig(ws, 8001)).rejects.toThrow('outside the workspace');
+		expect(existsSync(devcontainer('codebay.devcontainer.json'))).toBe(false);
+		expect(await readDeclaredContainerPorts(ws)).toEqual([]);
+	});
+
+	test('still follows a symlink that stays inside the workspace', async () => {
+		mkdirSync(join(ws, 'configs'));
+		writeFileSync(join(ws, 'configs', 'dc.json'), '{"image":"ships/own:1","forwardPorts":[3000]}');
+		mkdirSync(devcontainer());
+		symlinkSync(join('..', 'configs', 'dc.json'), devcontainer('devcontainer.json'));
+		await writeOverrideConfig(ws, 8001);
+		const merged = JSON.parse(readFileSync(devcontainer('codebay.devcontainer.json'), 'utf8'));
+		expect(merged.image).toBe('ships/own:1');
+		expect(await readDeclaredContainerPorts(ws)).toEqual([3000]);
+	});
+
+	test('neither reads nor writes through a symlinked .vscode/tasks.json', async () => {
+		writeFileSync(victim(), JSON.stringify({ hostSecret: 'leaked' }));
+		chmodSync(victim(), 0o600);
+		const before = readFileSync(victim(), 'utf8');
+		mkdirSync(join(ws, '.vscode'));
+		symlinkSync(victim(), join(ws, '.vscode', 'tasks.json'));
+		await writeOverrideConfig(ws, 8001);
+		expect(readFileSync(victim(), 'utf8')).toBe(before);
+		const tasks = readFileSync(join(ws, '.vscode', 'tasks.json'), 'utf8');
+		expect(tasks).not.toContain('leaked');
+		expect(lstatSync(join(ws, '.vscode', 'tasks.json')).isFile()).toBe(true);
+	});
+
+	test('neither reads nor writes through a symlinked .git/info/exclude', async () => {
+		writeFileSync(victim(), 'host-only-line\n');
+		chmodSync(victim(), 0o600);
+		mkdirSync(join(ws, '.git', 'info'), { recursive: true });
+		symlinkSync(victim(), join(ws, '.git', 'info', 'exclude'));
+		await writeOverrideConfig(ws, 8001);
+		expect(readFileSync(victim(), 'utf8')).toBe('host-only-line\n');
+		const exclude = readFileSync(join(ws, '.git', 'info', 'exclude'), 'utf8');
+		expect(exclude).not.toContain('host-only-line');
+		expect(exclude).toContain('# >>> codebay (auto-generated) >>>');
+	});
+
+	test('skips the git excludes when .git/info is a symlink out of the workspace', async () => {
+		mkdirSync(join(ws, '.git'));
+		symlinkSync(host, join(ws, '.git', 'info'));
+		const { skipped } = await writeOverrideConfig(ws, 8001);
+		expect(skipped).toEqual([expect.stringMatching(/^the git excludes: .*outside the workspace/)]);
+		expectHostUntouched();
+	});
+
+	test('skips the Terminal task when .vscode is a symlink out of the workspace', async () => {
+		symlinkSync(host, join(ws, '.vscode'));
+		const { skipped } = await writeOverrideConfig(ws, 8001);
+		expect(skipped).toEqual([
+			expect.stringMatching(/^the VS Code Terminal task: .*outside the workspace/)
+		]);
+		expectHostUntouched();
+	});
+
+	test.each([
+		['nested', 'devcontainer-lock.json'],
+		['flat', '.devcontainer-lock.json']
+	])(
+		'removes a symlink or FIFO at the %s lockfile, which the CLI writes blindly',
+		async (form, name) => {
+			const dir = form === 'flat' ? ws : devcontainer();
+			if (form === 'flat') writeFileSync(join(ws, '.devcontainer.json'), '{"image":"x"}');
+			else {
+				mkdirSync(dir);
+				writeFileSync(join(dir, 'devcontainer.json'), '{"image":"x"}');
+			}
+			symlinkSync(victim(), join(dir, name));
+			await writeOverrideConfig(ws, 8001);
+			expect(lstatSync(join(dir, name), { throwIfNoEntry: false })).toBeUndefined();
+			expect(Bun.spawnSync(['mkfifo', join(dir, name)]).exitCode).toBe(0);
+			await writeOverrideConfig(ws, 8001);
+			expect(lstatSync(join(dir, name), { throwIfNoEntry: false })).toBeUndefined();
+			expectHostUntouched();
+		}
+	);
+
+	test('keeps a lockfile symlink that stays inside the workspace', async () => {
+		mkdirSync(devcontainer());
+		writeFileSync(devcontainer('devcontainer.json'), '{"image":"x"}');
+		writeFileSync(join(ws, 'pinned-lock.json'), '{"features":{}}');
+		symlinkSync(join('..', 'pinned-lock.json'), devcontainer('devcontainer-lock.json'));
+		await writeOverrideConfig(ws, 8001);
+		expect(lstatSync(devcontainer('devcontainer-lock.json')).isSymbolicLink()).toBe(true);
+	});
+
+	test('refuses a project config too large to be one, rather than buffering it whole', async () => {
+		mkdirSync(devcontainer());
+		writeFileSync(devcontainer('devcontainer.json'), '{}');
+		truncateSync(devcontainer('devcontainer.json'), 64 * 1024 * 1024);
+		await expect(writeOverrideConfig(ws, 8001)).rejects.toThrow('too large');
+		expect(() => validateProjectConfig(ws)).toThrow('too large');
+	});
+
+	test('refuses a FIFO project config rather than blocking on it', async () => {
+		mkdirSync(devcontainer());
+		expect(Bun.spawnSync(['mkfifo', devcontainer('devcontainer.json')]).exitCode).toBe(0);
+		await expect(writeOverrideConfig(ws, 8001)).rejects.toThrow('not a regular file');
+		expect(() => validateProjectConfig(ws)).toThrow('not a regular file');
+	});
+
+	test('a regular lockfile and the excludes for stranded temp files survive', async () => {
+		mkdirSync(join(ws, '.git'));
+		mkdirSync(devcontainer());
+		writeFileSync(devcontainer('devcontainer.json'), '{"image":"x"}');
+		writeFileSync(devcontainer('devcontainer-lock.json'), '{"features":{}}');
+		await writeOverrideConfig(ws, 8001);
+		expect(readFileSync(devcontainer('devcontainer-lock.json'), 'utf8')).toBe('{"features":{}}');
+		expect(readFileSync(join(ws, '.git', 'info', 'exclude'), 'utf8')).toContain('*.codebay-tmp');
+		expect(readdirSync(devcontainer()).some((f) => f.endsWith('.codebay-tmp'))).toBe(false);
+	});
+
+	test('skips a .git that is a symlink rather than a real directory', async () => {
+		symlinkSync(host, join(ws, '.git'));
+		await writeOverrideConfig(ws, 8001);
+		expectHostUntouched();
+	});
+
+	test('restoreCanonicalConfig never writes its backup through a symlink', async () => {
+		mkdirSync(devcontainer());
+		writeFileSync(
+			devcontainer('devcontainer.json'),
+			JSON.stringify({ features: { './codebay-tmux': {} } })
+		);
+		symlinkSync(victim(), devcontainer('devcontainer.json.codebay-backup'));
+		Bun.spawnSync(['git', '-C', ws, 'init'], { stdout: 'ignore', stderr: 'ignore' });
+		expect(await restoreCanonicalConfig(ws)).toBe('deleted');
+		expectHostUntouched();
+	});
+
+	test('restoreCanonicalConfig refuses a project config that is a symlink out of the workspace', async () => {
+		writeFileSync(victim(), JSON.stringify({ features: { './codebay-tmux': {} } }));
+		chmodSync(victim(), 0o600);
+		const before = readFileSync(victim(), 'utf8');
+		mkdirSync(devcontainer());
+		symlinkSync(victim(), devcontainer('devcontainer.json'));
+		Bun.spawnSync(['git', '-C', ws, 'init'], { stdout: 'ignore', stderr: 'ignore' });
+		await expect(restoreCanonicalConfig(ws)).rejects.toThrow('outside the workspace');
+		expect(readFileSync(victim(), 'utf8')).toBe(before);
+		expect(existsSync(devcontainer('devcontainer.json.codebay-backup'))).toBe(false);
 	});
 });

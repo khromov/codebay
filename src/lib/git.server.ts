@@ -1,12 +1,15 @@
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readGhToken } from '../container-injections/github-credentials.ts';
 import { parseRepoUrl } from './repo-url.ts';
+import { readConfined } from './workspace-fs.server.ts';
 
-/** Reads the bind-mounted host copy, so polling the container's branch costs no `docker exec`. */
+/**
+ * Reads the bind-mounted host copy, so polling the container's branch costs no `docker exec` — and
+ * confined, since a planted FIFO there would otherwise hang every reconcile.
+ */
 export async function readGitBranch(workspacePath: string): Promise<string | null> {
 	try {
-		const head = (await readFile(join(workspacePath, '.git', 'HEAD'), 'utf8')).trim();
+		const head = (await readConfined(workspacePath, join(workspacePath, '.git', 'HEAD'))).trim();
 		const ref = head.match(/^ref:\s*refs\/heads\/(.+)$/);
 		if (ref) return ref[1] ?? null;
 		// Detached HEAD: the file holds a raw commit SHA instead of a ref.
