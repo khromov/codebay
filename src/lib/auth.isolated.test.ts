@@ -1,7 +1,16 @@
-import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test';
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	describe,
+	expect,
+	mock,
+	setSystemTime,
+	test
+} from 'bun:test';
 import type { MochiEvent, MochiResolveFn } from 'mochi-framework';
 import * as config from './config.server.ts';
-import { basicAuth, wsUpgradeAllowed } from './auth.server.ts';
+import { basicAuth, pinServer, wsUpgradeAllowed } from './auth.server.ts';
 import { PROXY_PREFIX, proxyRoutes } from './proxy.server.ts';
 
 const HOST = 'codebay.test';
@@ -44,8 +53,16 @@ function request(path: string, o: ReqOpts = {}): Request {
 	return new Request(`http://${HOST}${path}`, { method: o.method ?? 'GET', headers });
 }
 
+/** Stands in for Bun's server, whose `requestIP` is the only part the gate reads. */
+function serverFor(address: string): never {
+	return { requestIP: () => ({ address, family: 'IPv4', port: 40000 }) } as never;
+}
+
 /** `resolved` is the assertion that matters: a rejected request must never reach the route. */
-async function run(req: Request): Promise<{ status: number; resolved: boolean; res: Response }> {
+async function run(
+	req: Request,
+	address = '192.0.2.1'
+): Promise<{ status: number; resolved: boolean; res: Response }> {
 	let resolved = false;
 	const resolve: MochiResolveFn = async () => {
 		resolved = true;
@@ -57,7 +74,7 @@ async function run(req: Request): Promise<{ status: number; resolved: boolean; r
 		locals: {},
 		kind: 'api',
 		isWarmup: false,
-		server: undefined as never
+		server: serverFor(address)
 	} as MochiEvent;
 	const res = await basicAuth({ event, resolve });
 	return { status: res.status, resolved, res };
@@ -205,6 +222,103 @@ describe('auth gate with a password set', () => {
 	test('the container bridge stays reachable without the app password', async () => {
 		const { resolved } = await run(request('/api/bridge/attention', { method: 'POST' }));
 		expect(resolved).toBe(true);
+	});
+});
+
+describe('failed sign-in throttle', () => {
+	type Pinned = typeof globalThis & {
+		__codebayServer?: unknown;
+		__codebayAuthStrikes?: Map<string, unknown>;
+	};
+	const pinned = globalThis as Pinned;
+	const previousServer = pinned.__codebayServer;
+
+	beforeAll(() => setPassword(PASSWORD));
+	afterEach(() => setSystemTime());
+	afterAll(() => {
+		pinned.__codebayServer = previousServer;
+		pinned.__codebayAuthStrikes?.clear();
+	});
+
+	const guess = (n: number, address: string) =>
+		run(request(PROXY_HTTP, { origin: ORIGIN, password: `guess-${n}` }), address);
+	const signIn = (address: string) =>
+		run(request(PROXY_HTTP, { origin: ORIGIN, password: PASSWORD }), address);
+	const upgrade = (password: string) =>
+		wsUpgradeAllowed(request('/api/stream', { origin: ORIGIN, upgrade: true, password }));
+
+	test('a client that keeps guessing is locked out, even once it guesses right', async () => {
+		for (let n = 0; n < 50; n++) await guess(n, '198.51.100.1');
+		const { status, resolved, res } = await signIn('198.51.100.1');
+		expect(status).toBe(429);
+		expect(Number(res.headers.get('Retry-After'))).toBeGreaterThan(0);
+		expect(resolved).toBe(false);
+	});
+
+	test('another client is unaffected by someone else being locked out', async () => {
+		for (let n = 0; n < 50; n++) await guess(n, '198.51.100.2');
+		expect((await signIn('198.51.100.2')).status).toBe(429);
+		expect((await signIn('198.51.100.3')).resolved).toBe(true);
+	});
+
+	test('a stale credential replayed over and over (an open tab after a password change) is one guess', async () => {
+		for (let n = 0; n < 50; n++) await guess(0, '198.51.100.4');
+		expect((await signIn('198.51.100.4')).resolved).toBe(true);
+		// Nine more distinct guesses make ten, which proves the fifty replays counted as exactly one.
+		for (let n = 1; n < 10; n++) await guess(n, '198.51.100.4');
+		expect((await signIn('198.51.100.4')).status).toBe(429);
+	});
+
+	test('the lockout expires', async () => {
+		for (let n = 0; n < 50; n++) await guess(n, '198.51.100.5');
+		expect((await signIn('198.51.100.5')).status).toBe(429);
+		setSystemTime(new Date(Date.now() + 2 * 60_000));
+		expect((await signIn('198.51.100.5')).resolved).toBe(true);
+	});
+
+	test('repeat offenders wait longer each time', async () => {
+		const start = Date.now();
+		for (let n = 0; n < 50; n++) await guess(n, '198.51.100.6');
+		setSystemTime(new Date(start + 2 * 60_000));
+		for (let n = 50; n < 100; n++) await guess(n, '198.51.100.6');
+		const { res } = await signIn('198.51.100.6');
+		expect(Number(res.headers.get('Retry-After'))).toBeGreaterThan(60);
+	});
+
+	test('a lockout earned over HTTP also closes the Mochi.ws upgrade path', async () => {
+		for (let n = 0; n < 50; n++) await guess(n, '198.51.100.7');
+		pinServer(serverFor('198.51.100.7'));
+		expect(upgrade(PASSWORD)).toBe(false);
+		pinServer(serverFor('198.51.100.8'));
+		expect(upgrade(PASSWORD)).toBe(true);
+	});
+
+	test('guesses over the Mochi.ws upgrade path lock it out too', () => {
+		pinServer(serverFor('198.51.100.9'));
+		for (let n = 0; n < 50; n++) upgrade(`guess-${n}`);
+		expect(upgrade(PASSWORD)).toBe(false);
+	});
+
+	test('addresses in one IPv6 /64 share a lockout; another /64 does not', async () => {
+		for (let n = 0; n < 50; n++) await guess(n, `2001:db8:1:2::${n.toString(16)}`);
+		expect((await signIn('2001:db8:1:2:ffff:ffff:ffff:ffff')).status).toBe(429);
+		expect((await signIn('2001:db8:1:3::1')).resolved).toBe(true);
+	});
+
+	test('loopback is never locked out, since a local reverse proxy puts every client there', async () => {
+		for (const address of ['127.0.0.1', '::ffff:127.0.0.1', '::1']) {
+			for (let n = 0; n < 50; n++) await guess(n, address);
+			expect((await signIn(address)).resolved).toBe(true);
+		}
+	});
+
+	test("a proxied app's own non-Basic Authorization header is not a guess", async () => {
+		for (let n = 0; n < 50; n++) {
+			const req = request(PROXY_HTTP, { origin: ORIGIN });
+			req.headers.set('authorization', `Bearer token-${n}`);
+			await run(req, '198.51.100.10');
+		}
+		expect((await signIn('198.51.100.10')).resolved).toBe(true);
 	});
 });
 

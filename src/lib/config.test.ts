@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { binShim, devcontainerBin } from './config.server.ts';
+import { binShim, devcontainerBin, isLoopbackHost } from './config.server.ts';
 import { spawnCapture } from './spawn.server.ts';
 
 const WINDOWS = process.platform === 'win32';
@@ -43,5 +43,21 @@ describe('devcontainerBin', () => {
 	test('resolves to an argv that actually runs the CLI', async () => {
 		const version = await spawnCapture([...devcontainerBin(), '--version']);
 		expect(version).toMatch(/^\d+\.\d+\.\d+/);
+	});
+});
+
+describe('isLoopbackHost', () => {
+	// Anything this misses is refused at boot without a password, so a false negative costs a
+	// loopback user their server while a false positive exposes one.
+	test('accepts every loopback spelling a user would bind to', () => {
+		for (const host of ['127.0.0.1', '127.0.1.1', 'localhost', '::1']) {
+			expect(isLoopbackHost(host)).toBe(true);
+		}
+	});
+
+	test('rejects wildcard, LAN and look-alike addresses', () => {
+		for (const host of ['0.0.0.0', '::', '192.168.1.50', '127.0.0.1.evil.com', 'localhost.lan']) {
+			expect(isLoopbackHost(host)).toBe(false);
+		}
 	});
 });

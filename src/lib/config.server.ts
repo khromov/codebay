@@ -81,6 +81,13 @@ export const BASIC_AUTH_PASSWORD = process.env.BASIC_AUTH_PASSWORD || '';
 /** Loopback by default so an instance with no password isn't exposed to the LAN. */
 export const HOST = process.env.HOST || '127.0.0.1';
 
+/** Boot refuses a non-loopback bind with no password unless this deliberately opts out. */
+export const ALLOW_INSECURE_BIND = process.env.CODEBAY_ALLOW_INSECURE_BIND === '1';
+
+export function isLoopbackHost(host: string): boolean {
+	return host === 'localhost' || host === '::1' || /^127\.\d+\.\d+\.\d+$/.test(host);
+}
+
 /**
  * Forwarded app ports follow the server's bind; code-server's own port never does
  * (it runs with auth disabled). Anything but `0.0.0.0` degrades to loopback rather

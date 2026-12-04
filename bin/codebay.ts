@@ -46,6 +46,7 @@ Environment variables:
   DOCKER_HOST                Docker socket/URL (defaults to your active Docker context)
   HOST                       Bind address (default 127.0.0.1; set 0.0.0.0 for LAN access)
   BASIC_AUTH_PASSWORD        Enable HTTP Basic Auth over the whole UI (required for 0.0.0.0)
+  CODEBAY_ALLOW_INSECURE_BIND 1 = start on a non-loopback HOST without a password anyway
   CODEBAY_CLAUDE_CODE_TOKEN  Claude Code token to inject into every container
   CODEBAY_GITHUB_TOKEN       GitHub token to inject into every container
   DISABLE_OPEN_BROWSER=1     Skip opening the browser on startup`);
