@@ -139,10 +139,16 @@ export const proxyRoutes: Record<string, MochiRouteValue> = {
 	}),
 
 	[`${PROXY_PREFIX}/:id/*`]: Mochi.api(async (event) => {
-		const port = upstreamPort(event.params.id!);
+		const id = event.params.id!;
+		// Bun matches routes on the raw path while the handle chain sees the normalised one, so the
+		// two must agree that this request is still under the instance prefix.
+		const pathname = new URL(event.request.url).pathname;
+		if (!pathname.startsWith(proxyPathFor(id))) return new Response('Bad Request', { status: 400 });
+
+		const port = upstreamPort(id);
 		if (port === null) return new Response('Instance not running', { status: 502 });
 
-		const rest = restOf(event.url.pathname, event.params.id!);
+		const rest = restOf(pathname, id);
 
 		// An upgrade is a GET carrying `Upgrade: websocket`, so Bun routes it here too.
 		if (event.request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
