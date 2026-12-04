@@ -59,7 +59,7 @@ Comment the **why**, never the **what** — the code already says what it does, 
 **Live streams over WebSocket** (`instances.server.ts`, `bridge.server.ts`, `health.server.ts`):
 
 - _Central stream_ (`/api/stream`, `Mochi.ws`): one socket carries typed events for the whole UI — the full reconciled instance list **and** per-container health snapshots. A global `hub` broadcasts the list to all subscribers; it ticks every few seconds to catch external Docker state changes and pushes immediately on any mutation via `triggerReconcile()`. `listInstances()` reconciles persisted status against `docker inspect` and folds in in-memory attention + health state. A fresh socket is seeded with current state.
-- _Per-instance logs_ (`/api/instances/:id/logs`, `Mochi.ws`): an in-memory `registry` keeps a capped log buffer (2000 lines) per instance; subscribing replays the buffer then streams new chunks.
+- _Per-instance logs_ (`/api/instances/:id/logs`, `Mochi.ws`): an in-memory `registry` keeps a capped log buffer per instance — at most 2000 chunks **and** 4 Mi characters, oldest dropped first, with any single chunk cut to its last 1 Mi behind an inline marker (after `appendLog`'s secret redaction) — and subscribing replays the buffer (prefixed with the same marker once whole chunks were evicted) then streams new chunks.
 
 The hub, log registry, attention map, health monitors, in-flight boots, and DB handle are all pinned to `globalThis` (`__codebayHub`, `__codebayRegistry`, `__codebayAttention`, `__codebayHealth`, `__codebayProvisioning`, `__codebayDb`) so dev-mode hot reload doesn't reopen connections, orphan timers, or lose state.
 
