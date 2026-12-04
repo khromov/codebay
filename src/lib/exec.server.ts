@@ -20,9 +20,9 @@ function collector(
 	return {
 		stream: new Writable({
 			write(chunk: Buffer, _enc, cb) {
+				if (budget.left > 0) chunks.push(Buffer.from(chunk.subarray(0, budget.left)));
 				budget.left -= chunk.length;
 				if (budget.left < 0) overflow();
-				else chunks.push(Buffer.from(chunk));
 				cb();
 			}
 		}),
@@ -76,17 +76,22 @@ function wrapWithStdin(script: string): string {
 }
 
 /**
- * Resolves false on timeout. A host-side backstop only: the container process keeps running, so a
- * caller that needs the command itself killed must also wrap it in the container's own `timeout`.
+ * The timeout is a host-side backstop only: the container process keeps running, so a caller that
+ * needs the command itself killed must also wrap it in the container's own `timeout`.
  */
-function streamEnded(stream: NodeJS.ReadableStream, timeoutMs?: number): Promise<boolean> {
+function streamEnded(
+	stream: NodeJS.ReadableStream,
+	timeoutMs: number | undefined,
+	truncated: AbortSignal
+): Promise<'end' | 'timeout' | 'truncated'> {
 	return new Promise((resolve, reject) => {
-		const timer = timeoutMs ? setTimeout(() => resolve(false), timeoutMs) : null;
+		const timer = timeoutMs ? setTimeout(() => resolve('timeout'), timeoutMs) : null;
 		const settle = (fn: () => void) => {
 			if (timer) clearTimeout(timer);
 			fn();
 		};
-		stream.on('end', () => settle(() => resolve(true)));
+		truncated.addEventListener('abort', () => settle(() => resolve('truncated')));
+		stream.on('end', () => settle(() => resolve('end')));
 		stream.on('error', (e) => settle(() => reject(e)));
 	});
 }
@@ -98,7 +103,13 @@ function streamEnded(stream: NodeJS.ReadableStream, timeoutMs?: number): Promise
 export async function execInContainer(
 	target: ExecTarget,
 	opts: { script: string; stdin?: string; args?: string[]; capture?: boolean; timeoutMs?: number }
-): Promise<{ ok: boolean; stdout: string; error?: string }> {
+): Promise<{
+	ok: boolean;
+	stdout: string;
+	error?: string;
+	/** Output passed `EXEC_OUTPUT_MAX_BYTES`: `stdout` is its start, and `ok` is false since the command was abandoned, not finished. */
+	truncated?: boolean;
+}> {
 	const user = target.remoteUser?.trim() || 'root';
 	const hasStdin = opts.stdin !== undefined;
 	const stdinBytes = hasStdin ? Buffer.byteLength(opts.stdin!, 'utf8') : 0;
@@ -127,24 +138,30 @@ export async function execInContainer(
 		const stream = await exec.start({});
 
 		const budget = { left: EXEC_OUTPUT_MAX_BYTES };
-		const overflow = () =>
-			stream.destroy(
-				new Error(
-					`output exceeded the ${EXEC_OUTPUT_MAX_BYTES}-byte limit a container exec can buffer`
-				)
-			);
-		const out = collector(budget, overflow);
-		const err = collector(budget, overflow);
+		const truncation = new AbortController();
+		// Stopped right here rather than after the await, since a buffered stream keeps flowing until then.
+		const truncate = () => {
+			truncation.abort();
+			stream.destroy();
+		};
+		const out = collector(budget, truncate);
+		const err = collector(budget, truncate);
+		const ending = streamEnded(stream, opts.timeoutMs, truncation.signal);
 		// Uncaptured stdout is never returned, so a chatty install script needn't count against the ceiling.
 		exec.modem.demuxStream(stream, opts.capture ? out.stream : discard(), err.stream);
-		if (!(await streamEnded(stream, opts.timeoutMs))) {
+		const ended = await ending;
+		if (ended !== 'end') {
 			// Otherwise the exec socket and its demux collectors live on for as long as the command does.
 			stream.destroy();
-			return {
-				ok: false,
-				stdout: opts.capture ? out.text().trim() : '',
-				error: `timed out after ${opts.timeoutMs}ms`
-			};
+			const stdout = opts.capture ? out.text().trim() : '';
+			return ended === 'truncated'
+				? {
+						ok: false,
+						stdout,
+						truncated: true,
+						error: `output passed the ${EXEC_OUTPUT_MAX_BYTES}-byte limit a container exec can buffer and was truncated; the command may still be running`
+					}
+				: { ok: false, stdout, error: `timed out after ${opts.timeoutMs}ms` };
 		}
 
 		const code = (await exec.inspect()).ExitCode ?? 1;

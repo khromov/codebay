@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Readable } from 'node:stream';
+import { readContainerFileResult } from './container-files.server.ts';
 import {
 	EXEC_OUTPUT_MAX_BYTES,
 	EXEC_STDIN_MAX_BYTES,
 	afterMarker,
+	checkPresence,
 	execInContainer,
 	execTargetFor,
 	markerLine
@@ -14,6 +16,39 @@ const g = globalThis as unknown as { __codebayDocker?: Promise<unknown> };
 afterEach(() => {
 	g.__codebayDocker = undefined;
 });
+
+/**
+ * A container whose command writes `head` and then `fill` to one stream until `total` bytes,
+ * produced only as fast as it is read.
+ */
+function chattyContainer(
+	total: number,
+	opts: { to?: 'stdout' | 'stderr'; head?: string; fill?: string } = {}
+): { produced: () => number } {
+	let produced = 0;
+	const chunk = Buffer.from((opts.fill ?? 'a').repeat(64 * 1024));
+	g.__codebayDocker = Promise.resolve({
+		getContainer: () => ({
+			exec: async () => ({
+				start: async () =>
+					new Readable({
+						read() {
+							if (produced >= total) return void this.push(null);
+							const next = produced === 0 && opts.head ? Buffer.from(opts.head) : chunk;
+							produced += next.length;
+							this.push(next);
+						}
+					}),
+				modem: {
+					demuxStream: (s: Readable, out: NodeJS.WritableStream, err: NodeJS.WritableStream) =>
+						s.on('data', (c: Buffer) => (opts.to === 'stderr' ? err : out).write(c))
+				},
+				inspect: async () => ({ ExitCode: 0 })
+			})
+		})
+	});
+	return { produced: () => produced };
+}
 
 describe('execInContainer', () => {
 	test('refuses a payload the kernel would reject, before any exec is attempted', async () => {
@@ -52,48 +87,21 @@ describe('execInContainer', () => {
 		expect(res.error).toContain('exceeds');
 	});
 
-	/** A container whose command writes `total` bytes to one stream, produced only as fast as it is read. */
-	function chattyContainer(
-		total: number,
-		to: 'stdout' | 'stderr' = 'stdout'
-	): { produced: () => number } {
-		let produced = 0;
-		const chunk = Buffer.alloc(64 * 1024, 0x61);
-		g.__codebayDocker = Promise.resolve({
-			getContainer: () => ({
-				exec: async () => ({
-					start: async () =>
-						new Readable({
-							read() {
-								if (produced >= total) return void this.push(null);
-								produced += chunk.length;
-								this.push(chunk);
-							}
-						}),
-					modem: {
-						demuxStream: (s: Readable, out: NodeJS.WritableStream, err: NodeJS.WritableStream) =>
-							s.on('data', (c: Buffer) => (to === 'stdout' ? out : err).write(c))
-					},
-					inspect: async () => ({ ExitCode: 0 })
-				})
-			})
-		});
-		return { produced: () => produced };
-	}
-
-	test('stops reading and fails once captured output passes the ceiling', async () => {
+	test('stops reading past the ceiling and returns the start, flagged truncated', async () => {
 		const container = chattyContainer(EXEC_OUTPUT_MAX_BYTES * 8);
 		const res = await execInContainer({ containerId: 'c' }, { script: 'x', capture: true });
+		expect(res.truncated).toBe(true);
+		expect(res.stdout).toBe('a'.repeat(EXEC_OUTPUT_MAX_BYTES));
+		// The command was abandoned mid-run, so its exit was never seen.
 		expect(res.ok).toBe(false);
 		expect(res.error).toContain(`${EXEC_OUTPUT_MAX_BYTES}-byte limit`);
 		expect(container.produced()).toBeLessThan(EXEC_OUTPUT_MAX_BYTES * 2);
 	});
 
 	test('counts stderr against the ceiling even when stdout is not captured', async () => {
-		const container = chattyContainer(EXEC_OUTPUT_MAX_BYTES * 8, 'stderr');
+		const container = chattyContainer(EXEC_OUTPUT_MAX_BYTES * 8, { to: 'stderr' });
 		const res = await execInContainer({ containerId: 'c' }, { script: 'x' });
-		expect(res.ok).toBe(false);
-		expect(res.error).toContain(`${EXEC_OUTPUT_MAX_BYTES}-byte limit`);
+		expect(res).toMatchObject({ ok: false, stdout: '', truncated: true });
 		expect(container.produced()).toBeLessThan(EXEC_OUTPUT_MAX_BYTES * 2);
 	});
 
@@ -103,11 +111,72 @@ describe('execInContainer', () => {
 		expect(res).toEqual({ ok: true, stdout: '' });
 	});
 
-	test('returns captured output under the ceiling intact', async () => {
-		chattyContainer(1024 * 1024);
+	test('cuts one byte past the ceiling at exactly the ceiling', async () => {
+		chattyContainer(EXEC_OUTPUT_MAX_BYTES + 1, { head: 'a' });
+		const res = await execInContainer({ containerId: 'c' }, { script: 'x', capture: true });
+		expect(res.truncated).toBe(true);
+		expect(res.stdout).toBe('a'.repeat(EXEC_OUTPUT_MAX_BYTES));
+	});
+
+	test('charges stdout and stderr to one budget', async () => {
+		g.__codebayDocker = Promise.resolve({
+			getContainer: () => ({
+				exec: async () => ({
+					start: async () => new Readable({ read() {} }),
+					modem: {
+						demuxStream: (_s: Readable, out: NodeJS.WritableStream, err: NodeJS.WritableStream) => {
+							err.write(Buffer.alloc(EXEC_OUTPUT_MAX_BYTES - 10, 0x65));
+							out.write(Buffer.from('o'.repeat(100)));
+						}
+					},
+					inspect: async () => ({ ExitCode: 0 })
+				})
+			})
+		});
+		const res = await execInContainer({ containerId: 'c' }, { script: 'x', capture: true });
+		expect(res).toMatchObject({ ok: false, truncated: true, stdout: 'o'.repeat(10) });
+	});
+
+	test('a timeout returns what arrived, unflagged', async () => {
+		g.__codebayDocker = Promise.resolve({
+			getContainer: () => ({
+				exec: async () => ({
+					start: async () => new Readable({ read() {} }),
+					modem: {
+						demuxStream: (_s: Readable, out: NodeJS.WritableStream) =>
+							out.write(Buffer.from('so far'))
+					},
+					inspect: async () => ({ ExitCode: 0 })
+				})
+			})
+		});
+		const res = await execInContainer(
+			{ containerId: 'c' },
+			{ script: 'x', capture: true, timeoutMs: 30 }
+		);
+		expect(res).toEqual({ ok: false, stdout: 'so far', error: 'timed out after 30ms' });
+	});
+
+	test('returns output exactly at the ceiling intact and untruncated', async () => {
+		chattyContainer(EXEC_OUTPUT_MAX_BYTES);
 		const res = await execInContainer({ containerId: 'c' }, { script: 'x', capture: true });
 		expect(res.ok).toBe(true);
-		expect(res.stdout.length).toBe(1024 * 1024);
+		expect(res.truncated).toBeUndefined();
+		expect(res.stdout.length).toBe(EXEC_OUTPUT_MAX_BYTES);
+	});
+});
+
+describe('readers of framed output treat a truncated exec as a failure', () => {
+	test('checkPresence, even when the cut-off output happens to end in a 1', async () => {
+		chattyContainer(EXEC_OUTPUT_MAX_BYTES * 2, { fill: '1\n' });
+		expect(await checkPresence({ containerId: 'c' }, 'x')).toBe(false);
+	});
+
+	test('readContainerFileResult, rather than returning the cut-off content as the file', async () => {
+		chattyContainer(EXEC_OUTPUT_MAX_BYTES * 2, { head: '__CODEBAY_READ__O{"keep":', fill: 'x' });
+		const res = await readContainerFileResult({ containerId: 'c' }, { name: 'settings.json' });
+		expect(res.ok).toBe(false);
+		expect(res.ok ? '' : res.error).toContain('truncated');
 	});
 });
 

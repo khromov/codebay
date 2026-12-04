@@ -466,6 +466,22 @@ describe('polling', () => {
 		expect(settled?.status).toBe('error');
 		expect(settled?.error).toContain('not running');
 	});
+
+	test('a truncated poll is a missed pass, not a cut-off chunk or an exit', async () => {
+		// The exit code comes first, so parsing a cut-off reply would finish the run on half a chunk.
+		const huge = line({
+			type: 'assistant',
+			message: { content: [{ type: 'text', text: 'x'.repeat(10 * 1024 * 1024) }] }
+		});
+		fakeDocker([pollReply({ exit: '0', alive: '0', stream: huge })]);
+		const inst = seed();
+		created.push(inst.id);
+		const run = startRun(inst, 'go');
+		await pollRunNow(run.id); // launches
+		const after = await pollRunNow(run.id);
+		expect(after?.status).toBe('running');
+		expect(existsSync(runMirrorPath(run.id))).toBe(false);
+	});
 });
 
 describe('a run that answered while its background work kept claude up', () => {

@@ -93,7 +93,7 @@ export async function execCommand(
 			stdout: '',
 			stderr: res.error ?? 'the command could not be run',
 			timedOut: false,
-			truncated: false
+			truncated: res.truncated ?? false
 		};
 	}
 
@@ -181,6 +181,9 @@ export async function gitDiff(
 		execCommand(row, 'git rev-parse --abbrev-ref HEAD')
 	]);
 	if (diff.exitCode !== 0) throw new Error((diff.stderr || 'git diff failed').trim());
+	// -1 is an exec that never reported (truncated, wedged), not git's own answer — e.g. no commits yet.
+	const lost = [status, branch].find((r) => r.exitCode === -1);
+	if (lost) throw new Error(lost.stderr.trim());
 	return {
 		diff: diff.stdout,
 		status: status.stdout,
@@ -211,8 +214,9 @@ export async function gitPush(
 
 	let committed = false;
 	if (opts.commitMessage) {
-		const dirty = await execCommand(row, 'git status --porcelain');
-		if (dirty.stdout.trim()) {
+		// `must`, since a status that failed would read as a clean tree and push without the commit.
+		const dirty = await must(row, 'git status --porcelain');
+		if (dirty.trim()) {
 			await must(row, `git add -A && git commit -m ${quote(opts.commitMessage)}`);
 			committed = true;
 		}

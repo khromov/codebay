@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { PassThrough } from 'node:stream';
 import {
 	existsSync,
 	mkdirSync,
@@ -446,6 +447,42 @@ describe('runCapturePass', () => {
 		const container = stingyExec(0);
 		await runCapturePass(row(), { exec: container.exec, logsDir, mirrorDir });
 		expect(container.fetches()).toBe(1);
+	});
+
+	test('writes nothing from a fetch the real exec truncated, though its cut-off frame would parse', async () => {
+		dirs();
+		const g = globalThis as unknown as { __codebayDocker?: Promise<unknown> };
+		// A container whose fetch reply opens a valid frame, then floods past the exec ceiling.
+		const reply = (script: string) =>
+			script.includes('__CODEBAY_MANIFEST__')
+				? `__CODEBAY_MANIFEST__\n${CFG}\n${SESS}\t100\n`
+				: `__CODEBAY_FETCH__\n__CODEBAY_FILE__\t${SESS}\n` +
+					'QUFB'.repeat(EXEC_OUTPUT_MAX_BYTES / 2);
+		g.__codebayDocker = Promise.resolve({
+			getContainer: () => ({
+				exec: async ({ Cmd }: { Cmd: string[] }) => ({
+					start: async () => {
+						const s = new PassThrough();
+						queueMicrotask(() => s.end(reply(Cmd[2]!)));
+						return s;
+					},
+					modem: {
+						demuxStream: (s: PassThrough, out: NodeJS.WritableStream) => {
+							s.on('data', (c) => out.write(c));
+							s.resume();
+						}
+					},
+					inspect: async () => ({ ExitCode: 0 })
+				})
+			})
+		});
+		try {
+			await runCapturePass(row(), { logsDir, mirrorDir });
+		} finally {
+			g.__codebayDocker = undefined;
+		}
+		expect(existsSync(join(mirrorDir, 'projects', 'enc', 's1.jsonl'))).toBe(false);
+		expect(existsSync(join(logsDir, 'transcript-inst1-s1.jsonl'))).toBe(false);
 	});
 
 	test('reports a failed pass so the capture chain can self-terminate', async () => {

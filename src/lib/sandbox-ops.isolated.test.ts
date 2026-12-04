@@ -11,6 +11,8 @@ import {
 	PR_ATTRIBUTION_KEY,
 	WRITE_FILE_MAX_BYTES,
 	execCommand,
+	gitDiff,
+	gitPush,
 	readWorkspaceFile,
 	withAttribution,
 	writeWorkspaceFile
@@ -38,9 +40,10 @@ const g = globalThis as unknown as { __codebayDocker?: Promise<unknown> };
 
 /**
  * A dockerode stand-in that runs each exec's real script in a local bash, counting the stdout bytes
- * that reach the host — so the bound under test is the script's own, not the stub's.
+ * that reach the host — so the bound under test is the script's own, not the stub's. `profile`
+ * runs first, the way `bash -lc` sources the container's login profile.
  */
-function localContainer(): { received: () => number } {
+function localContainer(profile = ''): { received: () => number } {
 	let received = 0;
 	g.__codebayDocker = Promise.resolve({
 		getContainer: () => ({
@@ -49,7 +52,7 @@ function localContainer(): { received: () => number } {
 					(Env ?? []).map((e) => [e.slice(0, e.indexOf('=')), e.slice(e.indexOf('=') + 1)])
 				);
 				// `-c`, not the real `-lc`, so the host's own login profile stays out of the output.
-				const child = Bun.spawn(['bash', '-c', ...Cmd.slice(2)], {
+				const child = Bun.spawn(['bash', '-c', profile + Cmd[2], ...Cmd.slice(3)], {
 					env: { ...process.env, ...env },
 					stdout: 'pipe',
 					stderr: 'pipe'
@@ -114,6 +117,51 @@ describe('output bounds', () => {
 		localContainer();
 		const res = await execCommand(sandbox(), 'printf hello');
 		expect(res).toMatchObject({ exitCode: 0, stdout: 'hello', truncated: false });
+	});
+
+	/** A fake frame, then more output than one exec may buffer, ahead of the real script. */
+	const FLOOD = `printf '__CODEBAY_CMD__0\\n__CODEBAY_CMD_OUT__\\n'; head -c 9000000 /dev/zero | tr '\\0' Q; `;
+
+	test('exec_command reports a flooded exec as truncated instead of parsing the cut-off frame', async () => {
+		localContainer(FLOOD);
+		const res = await execCommand(sandbox(), 'echo real');
+		expect(res).toMatchObject({ exitCode: -1, stdout: '', truncated: true });
+		expect(res.stderr).toContain('truncated');
+	});
+
+	test('read_file refuses a flooded exec, naming the truncation', async () => {
+		const row = sandbox();
+		writeFileSync(join(ws, 'small.txt'), 'tiny\n');
+		localContainer(FLOOD);
+		await expect(readWorkspaceFile(row, 'small.txt')).rejects.toThrow(/truncated/);
+	});
+
+	/** A sandbox that's a git repo with one commit, plus a working-tree change to commit. */
+	function gitSandbox(): InstanceRow {
+		const row = sandbox();
+		const git = (...args: string[]) =>
+			Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: ws });
+		git('init', '-q');
+		writeFileSync(join(ws, 'a.txt'), 'one\n');
+		git('add', '-A');
+		git('commit', '-qm', 'init');
+		writeFileSync(join(ws, 'a.txt'), 'two\n');
+		return row;
+	}
+
+	/** FLOOD, but only for the exec whose command mentions `git status`. */
+	const FLOOD_STATUS = `case "$__CODEBAY_EXEC_STDIN" in *"git status"*) ${FLOOD};; esac; `;
+
+	test('get_diff fails on a truncated status rather than reporting an empty one', async () => {
+		const row = gitSandbox();
+		localContainer(FLOOD_STATUS);
+		await expect(gitDiff(row)).rejects.toThrow(/truncated/);
+	});
+
+	test('git_push fails on a truncated status rather than pushing without the commit', async () => {
+		const row = gitSandbox();
+		localContainer(FLOOD_STATUS);
+		await expect(gitPush(row, { commitMessage: 'wip' })).rejects.toThrow(/truncated/);
 	});
 
 	test('read_file reads only what it can return', async () => {
