@@ -73,3 +73,40 @@ describe.if(process.platform === 'win32')('browse escapes the drive it starts on
 		expect(db.getOption('last_viewed_folder')).toBe(root);
 	});
 });
+
+// It persists the folder it lists, and a GET carries no CSRF protection of its own: without the
+// app header a cross-site `<img>` could drive it.
+describe('the /api/browse route', () => {
+	async function hit(opts: { method?: string; header?: boolean }): Promise<Response> {
+		const { routes } = await import('../routes.ts');
+		const route = routes['/api/browse'] as unknown as {
+			handler: (event: unknown) => Promise<Response>;
+		};
+		const url = new URL(`http://codebay.test/api/browse?path=${encodeURIComponent(sub)}`);
+		const method = opts.method ?? 'GET';
+		const headers = opts.header ? { 'x-codebay-request': '1' } : undefined;
+		const request = new Request(url, { method, headers });
+		return route.handler({ request, url, method, params: {}, locals: {} });
+	}
+
+	test('refuses a request without the app header and persists nothing', async () => {
+		db.setOption('last_viewed_folder', root);
+		const res = await hit({});
+		expect(res.status).toBe(403);
+		expect(db.getOption('last_viewed_folder')).toBe(root);
+	});
+
+	test('refuses a non-GET method', async () => {
+		db.setOption('last_viewed_folder', root);
+		const res = await hit({ method: 'HEAD', header: true });
+		expect(res.status).toBe(405);
+		expect(db.getOption('last_viewed_folder')).toBe(root);
+	});
+
+	test('lists and persists the folder for the app itself', async () => {
+		const res = await hit({ header: true });
+		expect(res.status).toBe(200);
+		expect(((await res.json()) as { path: string }).path).toBe(sub);
+		expect(db.getOption('last_viewed_folder')).toBe(sub);
+	});
+});
