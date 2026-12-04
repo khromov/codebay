@@ -11,6 +11,7 @@ import {
 	APP_VERSION,
 	BASIC_AUTH_PASSWORD,
 	DATA_DIR,
+	FRAME_ANCESTORS,
 	HOST,
 	PORT,
 	PUBLIC_ORIGIN,
@@ -24,6 +25,13 @@ if (!BASIC_AUTH_PASSWORD) {
 if (HOST !== '127.0.0.1' && HOST !== 'localhost' && !BASIC_AUTH_PASSWORD) {
 	console.warn(
 		`⚠ Binding to ${HOST} (non-loopback) without a password — anyone on the network can reach this server.`
+	);
+}
+for (const token of FRAME_ANCESTORS.rejected) {
+	console.warn(
+		`⚠ Ignoring CODEBAY_FRAME_ANCESTORS entry ${JSON.stringify(token)}: give an exact origin with an ASCII ` +
+			'(punycode) or IPv4 host, like https://dash.example.com, or a non-web scheme like vscode-webview:. ' +
+			'Wildcards, IPv6 literals and http:/https:/ws:/wss: are refused.'
 	);
 }
 warnIfBuildStale();

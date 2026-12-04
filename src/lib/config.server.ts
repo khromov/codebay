@@ -97,6 +97,38 @@ export const TRUSTED_ORIGINS = (process.env.TRUSTED_ORIGINS || '')
 	.map((o) => o.trim())
 	.filter(Boolean);
 
+const SCHEME = '[a-z][a-z0-9+.-]*';
+const ORIGIN_SOURCE = new RegExp(`^${SCHEME}://[a-z0-9-]+(?:\\.[a-z0-9-]+)*(?::(\\d{1,5}))?$`, 'i');
+const SCHEME_SOURCE = new RegExp(`^${SCHEME}:$`, 'i');
+/** As good as `*`: CSP lets `ws:`/`wss:` match `http:`/`https:` too, so each of these admits every website. */
+const WEB_WIDE_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:']);
+
+function isFrameAncestor(source: string): boolean {
+	const origin = ORIGIN_SOURCE.exec(source);
+	if (origin) return origin[1] === undefined || (+origin[1] >= 1 && +origin[1] <= 65535);
+	return SCHEME_SOURCE.test(source) && !WEB_WIDE_SCHEMES.has(source.toLowerCase());
+}
+
+/**
+ * Only exact origins and non-web scheme sources (e.g. `vscode-webview:`) survive, so a typo can never
+ * smuggle a `;`-separated directive or a wildcard into the CSP; everything else lands in `rejected`.
+ */
+export function parseFrameAncestors(raw: string | undefined): {
+	sources: string[];
+	rejected: string[];
+} {
+	const sources: string[] = [];
+	const rejected: string[] = [];
+	for (const token of (raw ?? '').split(/[\s,]+/).filter(Boolean)) {
+		const source = token.replace(/\/$/, '');
+		if (isFrameAncestor(source)) sources.push(source);
+		else rejected.push(token);
+	}
+	return { sources, rejected };
+}
+
+export const FRAME_ANCESTORS = parseFrameAncestors(process.env.CODEBAY_FRAME_ANCESTORS);
+
 /**
  * Set to skip host-credential discovery, e.g. on a server with no Keychain.
  * A token entered in Settings still outranks these; see the credential injections.
