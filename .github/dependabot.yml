@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # Workflow actions are pinned to commit SHAs, which only move when this bumps them.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ['*']
