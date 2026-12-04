@@ -934,9 +934,8 @@ export async function deleteInstance(id: string): Promise<void> {
 	if (!row) return;
 	await cancelActiveRun(id, 'the sandbox was deleted');
 	stopHealthMonitor(id);
-	// Mirror the tail of the session before the transcripts die with the container; the periodic
-	// chain is stopped first so it can't race this last pass. The flat <LOGS_DIR>/*-<id>.jsonl
-	// archive is deliberately left on disk; the per-instance mirror goes with the instance below.
+	// Mirror the tail of the session before the transcripts die with the container (queued behind any
+	// periodic pass in flight); the flat <LOGS_DIR> archive outlives the instance, the mirror doesn't.
 	stopLogCapture(id);
 	if (row.container_id) {
 		await drainCapture(row).catch(() => undefined);
