@@ -4,7 +4,7 @@
 	import type { Terminal } from '@xterm/xterm';
 	import type { FitAddon } from '@xterm/addon-fit';
 	import RotateCw from '@lucide/svelte/icons/rotate-cw';
-	import { decodeOsc52 } from '../lib/osc52.ts';
+	import { createOsc52Gate } from '../lib/osc52.ts';
 
 	let {
 		id,
@@ -32,6 +32,7 @@
 	let connected = $state(false);
 	// Bumped whenever a socket is abandoned, so its late handlers can't resurrect a retry loop.
 	let gen = 0;
+	const osc52 = createOsc52Gate();
 
 	// ttyd's wire protocol: a single command byte prefixes every frame, sent as binary
 	// (matching ttyd's own client — libwebsockets delivers the raw bytes to the server).
@@ -147,6 +148,10 @@
 		if (active && focus) term?.focus();
 	}
 
+	function onPointerDown(e: PointerEvent) {
+		osc52.pointerDown(el.contains(e.target as Node));
+	}
+
 	/** A finished drag is both the moment the selection exists and the gesture the clipboard needs. */
 	function copySelection() {
 		const sel = term?.getSelection();
@@ -202,7 +207,7 @@
 			fitSafe();
 			// Without this, tmux's `set-clipboard on` writes land in a handler xterm doesn't have.
 			term.parser.registerOscHandler(52, (data) => {
-				const text = decodeOsc52(data);
+				const text = osc52.decode(data);
 				if (text !== null) void toClipboard(text);
 				return true;
 			});
@@ -234,10 +239,16 @@
 
 		// Shift+drag selects in xterm even while tmux owns the mouse; copy it before a repaint clears it.
 		el.addEventListener('mouseup', copySelection);
+		el.addEventListener('keydown', osc52.key, true);
+		window.addEventListener('pointerdown', onPointerDown, true);
+		window.addEventListener('pointerup', osc52.pointerUp, true);
 
 		return () => {
 			disposed = true;
 			el.removeEventListener('mouseup', copySelection);
+			el.removeEventListener('keydown', osc52.key, true);
+			window.removeEventListener('pointerdown', onPointerDown, true);
+			window.removeEventListener('pointerup', osc52.pointerUp, true);
 			sizeObs.disconnect();
 			themeObs?.disconnect();
 			scheme.removeEventListener('change', onScheme);

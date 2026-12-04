@@ -22,8 +22,12 @@ const monitors: Map<string, Monitor> = (globalForHealth.__codebayHealth ??= new 
 /** Named for what it measures — the served surface is ttyd in terminal mode, code-server in IDE. */
 export async function surfaceAccessible(port: number): Promise<boolean> {
 	try {
-		// Any HTTP response at all (200/302/401/…) means the server is listening.
-		await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(2000) });
+		// Any HTTP response at all (200/302/401/…) means the server is listening; following a
+		// redirect would let whatever answers on the container's port aim this host-side GET anywhere.
+		await fetch(`http://127.0.0.1:${port}/`, {
+			redirect: 'manual',
+			signal: AbortSignal.timeout(2000)
+		});
 		return true;
 	} catch {
 		return false;
