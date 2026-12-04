@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import * as fs from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import {
 	existsSync,
 	lstatSync,
@@ -6,12 +8,13 @@ import {
 	mkdtempSync,
 	readFileSync,
 	readdirSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { $ } from 'bun';
 import { deleteInstanceRow, insertInstance, setOption, type InstanceRow } from './db.server.ts';
 import {
@@ -34,6 +37,18 @@ afterEach(() => {
 
 // A dangling *file* symlink fixture needs Developer Mode on Windows, and doesn't behave like one without it.
 const posixOnly = test.skipIf(process.platform === 'win32');
+// Only Linux can write through a pinned inbox fd; elsewhere a mid-upload swap is still a known gap.
+const pinnable = test.skipIf(!existsSync('/proc/self/fd'));
+
+/** Runs `swap` right after saveUpload's `lstat` of the inbox `.gitignore`, i.e. after its check. */
+function swapAfterGitignoreLstat(swap: () => void) {
+	const realLstat = fs.lstatSync;
+	return spyOn(fs, 'lstatSync').mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => {
+		const st = realLstat(...args);
+		if (String(args[0]).endsWith('/.gitignore')) swap();
+		return st;
+	}) as typeof fs.lstatSync);
+}
 
 let seq = 0;
 function seed(overrides: Partial<InstanceRow> = {}): InstanceRow {
@@ -217,6 +232,127 @@ describe('saveUpload', () => {
 			'codebay-inbox is not a directory'
 		);
 		expect(existsSync(join(outside, 'photo.png'))).toBe(false);
+		rmSync(row.workspace_path, { recursive: true, force: true });
+		rmSync(outside, { recursive: true, force: true });
+	});
+
+	pinnable('an inbox swapped for a symlink after the check still receives the writes', async () => {
+		const row = seed();
+		const outside = mkdtempSync(join(tmpdir(), 'codebay-outside-'));
+		const inbox = join(row.workspace_path, 'codebay-inbox');
+		const moved = join(row.workspace_path, 'moved-inbox');
+		mkdirSync(inbox);
+		// Fires at the first write, i.e. after every check saveUpload makes on the inbox path.
+		let swapped = false;
+		const swap = () => {
+			if (swapped) return;
+			swapped = true;
+			renameSync(inbox, moved);
+			symlinkSync(outside, inbox);
+		};
+		const realOpen = fsp.open;
+		const realWrite = fs.writeFileSync;
+		const spies = [
+			spyOn(fsp, 'open').mockImplementation(((...args: Parameters<typeof fsp.open>) => {
+				swap();
+				return realOpen(...args);
+			}) as typeof fsp.open),
+			spyOn(fs, 'writeFileSync').mockImplementation(((
+				...args: Parameters<typeof fs.writeFileSync>
+			) => {
+				swap();
+				return realWrite(...args);
+			}) as typeof fs.writeFileSync)
+		];
+		try {
+			await saveUpload(row, 'photo.png', new Blob(['PWNED'])).catch(() => undefined);
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
+		expect(swapped).toBe(true);
+		expect(readdirSync(outside)).toEqual([]);
+		expect(readFileSync(join(moved, 'photo.png'), 'utf8')).toBe('PWNED');
+		rmSync(row.workspace_path, { recursive: true, force: true });
+		rmSync(outside, { recursive: true, force: true });
+	});
+
+	posixOnly(
+		'a legacy .gitignore swapped for a symlink mid-repair is not written through',
+		async () => {
+			const row = seed();
+			// Legacy content outside too, so a path-based re-read can't be what spares it.
+			const outside = join(mkdtempSync(join(tmpdir(), 'codebay-outside-')), 'bashrc');
+			writeFileSync(outside, '*\n!.gitignore\n');
+			const inbox = join(row.workspace_path, 'codebay-inbox');
+			mkdirSync(inbox);
+			const gitignore = join(inbox, '.gitignore');
+			writeFileSync(gitignore, '*\n!.gitignore\n');
+			const spy = swapAfterGitignoreLstat(() => {
+				rmSync(gitignore);
+				symlinkSync(outside, gitignore);
+			});
+			try {
+				await saveUpload(row, 'a.txt', new Blob(['x'])).catch(() => undefined);
+			} finally {
+				spy.mockRestore();
+			}
+			expect(readFileSync(outside, 'utf8')).toBe('*\n!.gitignore\n');
+			rmSync(row.workspace_path, { recursive: true, force: true });
+			rmSync(dirname(outside), { recursive: true, force: true });
+		}
+	);
+
+	posixOnly(
+		'a legacy .gitignore swapped for a FIFO mid-repair neither blocks nor is written',
+		async () => {
+			const row = seed();
+			const inbox = join(row.workspace_path, 'codebay-inbox');
+			mkdirSync(inbox);
+			const gitignore = join(inbox, '.gitignore');
+			writeFileSync(gitignore, '*\n!.gitignore\n');
+			const spy = swapAfterGitignoreLstat(() => {
+				rmSync(gitignore);
+				Bun.spawnSync(['mkfifo', gitignore]);
+			});
+			// Opens the write end late, so a regression to a blocking read stalls for seconds, not forever.
+			const unblock = Bun.spawn(['sh', '-c', 'sleep 3; : > "$1"', 'sh', gitignore]);
+			const started = Date.now();
+			try {
+				await saveUpload(row, 'a.txt', new Blob(['x']));
+			} finally {
+				spy.mockRestore();
+				unblock.kill();
+			}
+			expect(Date.now() - started).toBeLessThan(2000);
+			expect(lstatSync(gitignore).isFIFO()).toBe(true);
+			expect(readFileSync(join(inbox, 'a.txt'), 'utf8')).toBe('x');
+			rmSync(row.workspace_path, { recursive: true, force: true });
+		}
+	);
+
+	pinnable('an inbox swapped for a symlink just before it is pinned is refused', async () => {
+		const row = seed();
+		const outside = mkdtempSync(join(tmpdir(), 'codebay-outside-'));
+		const inbox = join(row.workspace_path, 'codebay-inbox');
+		const realMkdir = fs.mkdirSync;
+		const spy = spyOn(fs, 'mkdirSync').mockImplementation(((
+			...args: Parameters<typeof fs.mkdirSync>
+		) => {
+			const out = realMkdir(...args);
+			if (String(args[0]) === inbox) {
+				rmSync(inbox, { recursive: true });
+				symlinkSync(outside, inbox);
+			}
+			return out;
+		}) as typeof fs.mkdirSync);
+		try {
+			await expect(saveUpload(row, 'photo.png', new Blob(['x']))).rejects.toThrow(
+				'codebay-inbox is not a directory'
+			);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(readdirSync(outside)).toEqual([]);
 		rmSync(row.workspace_path, { recursive: true, force: true });
 		rmSync(outside, { recursive: true, force: true });
 	});

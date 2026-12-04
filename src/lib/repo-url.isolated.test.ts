@@ -46,6 +46,18 @@ describe('parseRepoUrl', () => {
 		});
 	});
 
+	test('rejects an all-dot repo, which as a clone folder would escape the instance dir', () => {
+		for (const bad of [
+			'github.com/owner/..',
+			'github.com/owner/.',
+			'github.com/owner/...',
+			'git@github.com:owner/..',
+			'git@github.com:owner/...git'
+		]) {
+			expect(parseRepoUrl(bad)).toBeNull();
+		}
+	});
+
 	test('rejects local paths and non-repo strings', () => {
 		for (const bad of [
 			'/Users/k/Documents/GitHub/devcontainers-manager',
