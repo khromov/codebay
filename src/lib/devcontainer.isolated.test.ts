@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { PUBLISH_HOST } from './config.server.ts';
+import { PUBLISH_HOST, TTYD_PORT } from './config.server.ts';
 import { setOption } from './db.server.ts';
 import {
 	CLAUDE_RESTORE_MOUNT,
@@ -856,13 +856,13 @@ describe('writeOverrideConfig terminal mode', () => {
 		expect(cmd).toContain('command -v ttyd >/dev/null 2>&1 || exit 0');
 	});
 
-	test('guards the ttyd launch by process name, not by a self-matching cmdline pattern', async () => {
+	test('guards the ttyd launch by its port, not by the process list', async () => {
 		await writeOverrideConfig(dir, 8001, [], undefined, 'terminal');
 		const cmd = readDevcontainer().postStartCommand as string;
-		expect(cmd).toContain('pgrep -x ttyd');
-		// `pgrep -f` matches the launch shell's own cmdline, so the guard would fire every time
-		// and ttyd would never start (nothing ever listening on 7681).
-		expect(cmd).not.toContain('pgrep -f');
+		expect(cmd).toContain(`/dev/tcp/127.0.0.1/${TTYD_PORT}`);
+		// `pgrep -x` matches any process named ttyd and `pgrep -f` the launch shell's own cmdline,
+		// so either could skip the launch with nothing listening on 7681.
+		expect(cmd).not.toContain('pgrep');
 	});
 
 	test('the launcher runs claude under tmux and waits on the injections sentinel', async () => {
@@ -1287,4 +1287,74 @@ describe('the effort the auto-launched claude starts at', () => {
 		expect(out).toContain('ARGS:--dangerously-skip-permissions --effort max\n');
 		expect(out).toContain('ARGS:--dangerously-skip-permissions\n');
 	});
+});
+
+describe("the terminal launcher's already-running guard", () => {
+	let dir: string;
+	let launched: string;
+
+	// `--version` parks so it overlaps the launcher, like a health check's probe can; the marker goes
+	// through `mv` so the poll below never reads it half-written.
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), 'codebay-ttyd-guard-'));
+		launched = join(dir, 'launched');
+		mkdirSync(join(dir, 'bin'));
+		writeFileSync(
+			join(dir, 'bin', 'ttyd'),
+			`#!/bin/sh\nif [ "$1" = --version ]; then read -r _; exit 0; fi\nprintf '%s' "$*" > '${launched}.tmp' && mv '${launched}.tmp' '${launched}'\n`,
+			{ mode: 0o755 }
+		);
+	});
+	afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+	// Rehomed onto a scratch port and log so a host that serves its own ttyd on 7681 (a
+	// terminal-mode sandbox running this suite) can't decide the outcome.
+	async function runLauncher(port: number, waitMs: number): Promise<string | null> {
+		const cmd = launchCommandFor('terminal')
+			.replaceAll(String(TTYD_PORT), String(port))
+			.replaceAll('/tmp/ttyd.log', join(dir, 'ttyd.log'));
+		const proc = Bun.spawn(['sh', '-c', cmd], {
+			cwd: dir,
+			env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` },
+			stdout: 'pipe'
+		});
+		// The guarded list runs backgrounded and holds this pipe until it exits or hands off to nohup.
+		await new Response(proc.stdout).text();
+		expect(await proc.exited).toBe(0);
+		const deadline = Date.now() + waitMs;
+		while (!existsSync(launched) && Date.now() < deadline) await Bun.sleep(20);
+		return existsSync(launched) ? readFileSync(launched, 'utf8') : null;
+	}
+
+	async function freePort(): Promise<number> {
+		const probe = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+		const { port } = probe;
+		probe.stop(true);
+		return port;
+	}
+
+	test.skipIf(process.platform === 'win32')(
+		'starts the surface even while an unrelated process named ttyd is running',
+		async () => {
+			const stray = Bun.spawn([join(dir, 'bin', 'ttyd'), '--version'], { stdin: 'pipe' });
+			try {
+				const port = await freePort();
+				expect(await runLauncher(port, 3000)).toStartWith(`--port ${port} --writable`);
+			} finally {
+				stray.kill();
+			}
+		}
+	);
+
+	test.skipIf(process.platform === 'win32')(
+		'does not start a second ttyd while the surface port is already served',
+		async () => {
+			const surface = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+			try {
+				expect(await runLauncher(surface.port, 500)).toBeNull();
+			} finally {
+				surface.stop(true);
+			}
+		}
+	);
 });

@@ -360,14 +360,14 @@ const ttydLaunchScript = (permissionMode: ClaudePermissionMode): string =>
 	'\n' +
 	'exec "$SHELL" -l\n';
 
-// ttyd defaults to read-only, so --writable is required for keyboard input. Guarded by `pgrep -x`
-// (process name) so a folderOpen/rebuild can't stack a second daemon — never `pgrep -f`, whose
-// cmdline match also matches this very shell, which would skip the launch every time.
+// ttyd defaults to read-only, so --writable is required for keyboard input. Guarded by a port probe
+// like code-server's, since `pgrep -x ttyd` matches any process named ttyd (even a passing
+// `ttyd --version`) and `pgrep -f` matches this very shell's own argv.
 const TTYD_LAUNCH =
 	`bash -c "` +
 	`export SHELL=\\"\${SHELL:-/bin/bash}\\"; ` +
 	`command -v ttyd >/dev/null 2>&1 || exit 0; ` +
-	`pgrep -x ttyd >/dev/null 2>&1 || ` +
+	`(exec 3<>/dev/tcp/127.0.0.1/${TTYD_PORT}) 2>/dev/null || ` +
 	// --url-arg forwards the connection URL's `?arg=` into the launcher's argv, so one ttyd serves
 	// both the Claude session and the split view's scratch shell (--writable is covered above).
 	`nohup ttyd --port ${TTYD_PORT} --writable --url-arg ` +
