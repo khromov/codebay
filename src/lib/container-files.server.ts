@@ -47,10 +47,11 @@ export function parseReadScriptOutput(stdout: string, name: string): ContainerRe
 
 export function writeFileScript(file: ContainerFile): string {
 	const mode = file.mode ?? '644';
-	// `set -e` so a partial write can't exit 0 and get reported as a success.
+	// `set -e` so a partial write can't exit 0 and get reported as a success; the subshell's umask
+	// births the file owner-only, so a secret is never readable in the gap before its chmod.
 	return (
 		`set -e; ${HOME_PRELUDE}f="${filePath(file)}"; mkdir -p "$(dirname "$f")"; ` +
-		`printf '%s' "$CODEBAY_STDIN" > "$f"; chmod ${mode} "$f"`
+		`(umask 077; printf '%s' "$CODEBAY_STDIN" > "$f"); chmod ${mode} "$f"`
 	);
 }
 

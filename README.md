@@ -57,7 +57,8 @@ deletes them.
 
 > **Anything holding the token can create containers and run agents with your GitHub and Claude
 > credentials, with permission prompts bypassed inside the container.** Treat it like a password, and
-> regenerate it from Settings if it leaks.
+> regenerate it from Settings if it leaks. Turning the server off revokes the token; turning it back on
+> mints a new one.
 
 ## Workspace uploads
 

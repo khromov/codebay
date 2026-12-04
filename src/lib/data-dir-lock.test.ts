@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	utimesSync,
+	writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -39,6 +47,8 @@ describe('acquireDataDirLock', () => {
 		expect(lock.ok).toBe(true);
 		const holder = JSON.parse(readFileSync(join(dir, LOCK_FILE), 'utf8'));
 		expect(holder.pid).toBe(process.pid);
+		// The data dir holds every token; Windows has no mode bits to check.
+		if (process.platform !== 'win32') expect(statSync(dir).mode & 0o777).toBe(0o700);
 	});
 
 	test('refuses a data dir another live manager holds, naming it', () => {

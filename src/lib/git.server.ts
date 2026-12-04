@@ -69,6 +69,8 @@ export async function cloneRepo(
 		env.GIT_CONFIG_COUNT = '1';
 		env.GIT_CONFIG_KEY_0 = `http.https://${parsed.host}/.extraheader`;
 		env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${basic}`;
+	} else {
+		onLog(`No GitHub credential for ${parsed.host}; cloning unauthenticated\n`);
 	}
 
 	const args = ['git', 'clone', '--progress'];

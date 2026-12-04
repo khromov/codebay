@@ -33,7 +33,7 @@ export function acquireDataDirLock(dir: string, now = Date.now()): LockResult {
 	if (existing && now - existing.mtimeMs < LOCK_STALE_MS && existing.holder?.pid !== process.pid) {
 		return { ok: false, holder: existing.holder, path };
 	}
-	mkdirSync(dir, { recursive: true });
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const holder: LockHolder = { pid: process.pid, host: hostname(), startedAt: now };
 	writeFileSync(path, JSON.stringify(holder) + '\n');
 	const timer = setInterval(() => {
