@@ -1,7 +1,7 @@
-import { Mochi, sequence, silenceInternalRoutes } from 'mochi-framework';
+import { Mochi, silenceInternalRoutes } from 'mochi-framework';
 import { routes } from './routes.ts';
-import { basicAuth, tokenAuthenticated } from './lib/auth.server.ts';
-import { themeHandle } from './lib/theme.server.ts';
+import { tokenAuthenticated } from './lib/auth.server.ts';
+import { appHandle } from './lib/handle.server.ts';
 import { PROXY_PREFIX } from './lib/proxy.server.ts';
 import { resumeRuns } from './lib/agent-runs.server.ts';
 import { warnIfBuildStale } from './lib/build-freshness.server.ts';
@@ -11,6 +11,7 @@ import {
 	APP_VERSION,
 	BASIC_AUTH_PASSWORD,
 	DATA_DIR,
+	FRAME_ANCESTORS,
 	HOST,
 	PORT,
 	PUBLIC_ORIGIN,
@@ -24,6 +25,13 @@ if (!BASIC_AUTH_PASSWORD) {
 if (HOST !== '127.0.0.1' && HOST !== 'localhost' && !BASIC_AUTH_PASSWORD) {
 	console.warn(
 		`⚠ Binding to ${HOST} (non-loopback) without a password — anyone on the network can reach this server.`
+	);
+}
+for (const token of FRAME_ANCESTORS.rejected) {
+	console.warn(
+		`⚠ Ignoring CODEBAY_FRAME_ANCESTORS entry ${JSON.stringify(token)}: give an exact origin with an ASCII ` +
+			'(punycode) or IPv4 host, like https://dash.example.com, or a non-web scheme like vscode-webview:. ' +
+			'Wildcards, IPv6 literals and http:/https:/ws:/wss: are refused.'
 	);
 }
 warnIfBuildStale();
@@ -61,7 +69,7 @@ await Mochi.serve({
 	maxRequestBodySize: UPLOAD_MAX_BYTES,
 	development: process.env.MODE === 'development',
 	htmlShell: './src/shell.html',
-	handle: sequence(basicAuth, themeHandle),
+	handle: appHandle,
 	// Without a pinned origin, Mochi's CSRF check refuses every form POST in production.
 	proxy: {
 		origin: PUBLIC_ORIGIN

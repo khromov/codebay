@@ -87,6 +87,10 @@ async function proxyHttp(event: MochiApiEvent, port: number, rest: string): Prom
 	resHeaders.delete('content-encoding'); // body is already decoded by fetch
 	resHeaders.delete('transfer-encoding'); // Bun re-frames the streamed body
 	resHeaders.delete('content-length'); // may not match after re-framing; let Bun set it
+	// code-server sends `/`, which would let any container script register a service worker over the manager's own pages.
+	if (resHeaders.has('service-worker-allowed')) {
+		resHeaders.set('service-worker-allowed', proxyPathFor(event.params.id!));
+	}
 	return new Response(upstream.body, {
 		status: upstream.status,
 		statusText: upstream.statusText,
