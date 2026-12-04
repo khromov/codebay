@@ -8,6 +8,7 @@ import {
 	deleteFolderHistory,
 	deleteInstanceRow,
 	getInstance,
+	getOption,
 	insertInstance,
 	setOption,
 	type InstanceRow
@@ -91,6 +92,8 @@ function seed(overrides: Partial<InstanceRow> = {}): InstanceRow {
 		mode: 'terminal',
 		terminal_split: 0,
 		config_migrated: 1,
+		origin_port: null,
+		surface_secret: null,
 		...overrides
 	};
 	insertInstance(row);
@@ -111,9 +114,10 @@ afterEach(() => {
 });
 
 describe('sanitizeInstance', () => {
-	test('strips bridge_token and resolves a legacy null avatar to a catalog sprite', () => {
-		const out = sanitizeInstance(seed({ avatar: null }));
+	test('strips both secrets and resolves a legacy null avatar to a catalog sprite', () => {
+		const out = sanitizeInstance(seed({ avatar: null, surface_secret: 'e'.repeat(64) }));
 		expect('bridge_token' in out).toBe(false);
+		expect('surface_secret' in out).toBe(false);
 		expect(avatars.some((a) => a.name === out.avatar)).toBe(true);
 	});
 
@@ -391,6 +395,14 @@ describe('deleteInstance', () => {
 		expect(getInstance(row.id)).toBeNull();
 	});
 
+	test("retires the instance's origin port so no later origin or forward inherits it", async () => {
+		fakeDeleteDocker();
+		setOption('retired_origin_ports', JSON.stringify([8990]));
+		const row = seed({ origin_port: 8991 });
+		await deleteInstance(row.id);
+		expect(JSON.parse(getOption('retired_origin_ports')!)).toEqual([8990, 8991]);
+	});
+
 	test('still removes the images of a boot that failed before recording a container', async () => {
 		const events = fakeDeleteDocker();
 		const row = seed({ container_id: null, status: 'error' });
@@ -432,6 +444,13 @@ describe('redactSecrets', () => {
 		setOption('custom_env_vars', JSON.stringify([{ name: 'TOKEN', value: 'supersecret' }]));
 		invalidateSecretValues();
 		expect(redactSecrets('echo supersecret')).toBe('echo supersecret');
+	});
+
+	test("masks an instance's surface secret, which docker run echoes as -e", () => {
+		const secret = 'd'.repeat(64);
+		seed({ surface_secret: secret });
+		invalidateSecretValues();
+		expect(redactSecrets(`-e HASHED_PASSWORD=${secret}`)).toBe('-e HASHED_PASSWORD=••••');
 	});
 
 	test('leaves values shorter than 4 chars alone so short strings do not blank the log', () => {

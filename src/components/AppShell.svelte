@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { ideUrl, type Instance, type InstanceFilter, type Preflight } from '../types.ts';
+	import type { Instance, InstanceFilter, Preflight } from '../types.ts';
 	import { findAvatar, type AvatarArt } from '../avatars/index.ts';
 	import { tick } from 'svelte';
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { nextTabIndex } from '../lib/tab-nav.ts';
 	import DashboardView from './DashboardView.svelte';
 	import DropZone from './DropZone.svelte';
@@ -17,6 +17,8 @@
 	import toast, { Toaster } from 'svelte-french-toast';
 	import { TOAST_OPTIONS } from '../toast.ts';
 	import { filesFrom, uploadFile } from '../lib/upload.ts';
+	import { surfaceUrl } from '../lib/surface.ts';
+	import { parseFrameMessage, type FrameConfig } from '../lib/frame-bridge.ts';
 
 	// `snapshot` seeds the live state so neither view renders a loading flash first.
 	let {
@@ -187,17 +189,49 @@
 
 	const activeInstance = $derived(running.find((i) => i.id === active));
 
-	// A pane opened with "Open anyway" before code-server was up is stuck on the proxy's 503
-	// forever, and a document reload would tear down every other tab's editor.
 	const frames: Record<string, HTMLIFrameElement | null> = {};
 
+	// Each editor sits on its own origin, opened by a single-use ticket minted per mount; the
+	// URL doubles as the key that remounts the iframe, since re-pointing `src` on a live element
+	// would push a parent session-history entry and break the shell's back button.
+	const frameSrc = new SvelteMap<string, string>();
+	const minting = new SvelteSet<string>();
+	// Left to the reload button rather than retried, so a persistent failure isn't a toast loop.
+	const mintFailed = new SvelteSet<string>();
+
+	const frameOrigin = (id: string): string | null => {
+		const src = frameSrc.get(id);
+		return src ? new URL(src).origin : null;
+	};
+
+	async function mintFrame(id: string) {
+		minting.add(id);
+		try {
+			frameSrc.set(id, await surfaceUrl(id, 'frame'));
+		} catch (err) {
+			mintFailed.add(id);
+			toast.error((err as Error).message);
+		} finally {
+			minting.delete(id);
+		}
+	}
+
+	$effect(() => {
+		for (const inst of running) {
+			if (inst.mode === 'terminal' || !visited.has(inst.id) || !mountable(inst.id)) continue;
+			if (frameSrc.has(inst.id) || minting.has(inst.id) || mintFailed.has(inst.id)) continue;
+			void mintFrame(inst.id);
+		}
+	});
+
+	// A pane opened with "Open anyway" before code-server was up is stuck on the proxy's 503
+	// forever, and a document reload would tear down every other tab's editor.
 	function reloadActive() {
 		const inst = activeInstance;
 		if (!inst || inst.mode === 'terminal') return;
 		loadedFrames.delete(inst.id);
-		// `location.replace`, not `src =`: assigning src pushes a parent session-history entry,
-		// which would break the shell's pushState back button.
-		frames[inst.id]?.contentWindow?.location.replace(ideUrl(inst));
+		mintFailed.delete(inst.id);
+		frameSrc.delete(inst.id);
 	}
 
 	$effect(() => {
@@ -207,30 +241,38 @@
 	// Alt+1-9 switches tabs. Alt, specifically: Cmd/Ctrl+digit is reserved by the browser
 	// for its own tabs and can't be intercepted, and Ctrl+Alt is AltGr on many European
 	// layouts, so it would collide with typing punctuation.
-	function jumpToTab(e: KeyboardEvent, fromFrame: boolean) {
-		if (!e.altKey || e.ctrlKey || e.metaKey || editingId || !tabShortcutsEnabled()) return;
-		// `code`, not `key`: Alt+digit emits punctuation on macOS layouts.
-		const digit = /^Digit([1-9])$/.exec(e.code)?.[1];
-		if (!digit) return;
+	function jumpToDigit(digit: string, fromFrame: boolean): boolean {
+		if (editingId || !tabShortcutsEnabled()) return false;
 		const next = nextTabIndex(
 			running.findIndex((i) => i.id === active),
 			digit,
 			running.length
 		);
 		const target = next === null ? undefined : running[next];
-		if (!target) return;
-		e.preventDefault();
-		// Stops the editor acting on the same keystroke as well.
-		e.stopPropagation();
+		if (!target) return false;
 		navigate(`/ide/${target.id}`);
 		// Came from inside an editor, so land inside the next one rather than dumping
 		// focus on the body — after a tick, once the destination pane is no longer hidden.
-		if (fromFrame) void tick().then(() => frames[target.id]?.contentWindow?.focus());
+		if (fromFrame) void tick().then(() => frames[target.id]?.focus());
+		return true;
 	}
 
-	// Joined rather than an array so the value compares equal across reconcile ticks —
-	// otherwise the effect below would tear down and re-add every listener every few
-	// seconds, with a window each time where a keystroke lands on nothing.
+	// Capture phase, so it lands before xterm.js in the terminal panes.
+	$effect(() => {
+		if (!onIde) return;
+		function onKey(e: KeyboardEvent) {
+			if (!e.altKey || e.ctrlKey || e.metaKey) return;
+			// `code`, not `key`: Alt+digit emits punctuation on macOS layouts.
+			const digit = /^Digit([1-9])$/.exec(e.code)?.[1];
+			if (!digit || !jumpToDigit(digit, false)) return;
+			e.preventDefault();
+			e.stopPropagation();
+		}
+		window.addEventListener('keydown', onKey, { capture: true });
+		return () => window.removeEventListener('keydown', onKey, { capture: true });
+	});
+
+	// Joined rather than an array so the value compares equal across reconcile ticks.
 	const framedTabIds = $derived(
 		running
 			.filter((i) => i.mode !== 'terminal' && loadedFrames.has(i.id))
@@ -238,24 +280,53 @@
 			.join(' ')
 	);
 
-	// A focused iframe never bubbles keydown to the parent, so the shortcut has to be
-	// installed inside each editor document as well — possible only because the proxy
-	// serves code-server same-origin under /p/:id/. Capture phase, so it lands before
-	// VS Code's own handlers (and before xterm.js in the terminal panes).
+	/** The editor can't read this shell's settings, so it is told whether, and how far, to intercept. */
+	function sendFrameConfig(id: string, tabCount: number) {
+		const origin = frameOrigin(id);
+		const win = frames[id]?.contentWindow;
+		if (!origin || !win) return;
+		const msg: FrameConfig = {
+			type: 'codebay:config',
+			tabShortcuts: tabShortcutsEnabled(),
+			tabCount
+		};
+		win.postMessage(msg, origin);
+	}
+
 	$effect(() => {
-		if (!onIde) return;
-		function listen(target: Window, fromFrame: boolean) {
-			const handler = (e: KeyboardEvent) => jumpToTab(e, fromFrame);
-			target.addEventListener('keydown', handler, { capture: true });
-			return () => target.removeEventListener('keydown', handler, { capture: true });
+		const count = running.length;
+		for (const id of framedTabIds.split(' ').filter(Boolean)) sendFrameConfig(id, count);
+	});
+
+	// A focused iframe never bubbles keydown to the parent, and the editor is cross-origin, so a
+	// script the instance origin injects forwards Alt+digit here. The container controls that
+	// origin, so a message is only honoured from the active pane's own frame and origin.
+	$effect(() => {
+		function onMessage(e: MessageEvent) {
+			const msg = parseFrameMessage(e.data);
+			if (!msg) return;
+			const id = Object.keys(frames).find((k) => e.source && frames[k]?.contentWindow === e.source);
+			if (!id || e.origin !== frameOrigin(id)) return;
+			if (msg.type === 'codebay:ready') {
+				sendFrameConfig(id, running.length);
+				return;
+			}
+			// A real keystroke in the frame focuses it and activates this document too, so a
+			// container posting on its own, without the user typing into it, switches nothing.
+			const typing =
+				document.activeElement === frames[id] && navigator.userActivation?.isActive !== false;
+			if (onIde && id === active && typing) jumpToDigit(msg.digit, true);
 		}
-		const detach = [listen(window, false)];
-		// A reloaded iframe gets a fresh Window, and the old listener dies with it.
-		for (const id of framedTabIds.split(' ').filter(Boolean)) {
-			const frameWindow = frames[id]?.contentWindow;
-			if (frameWindow) detach.push(listen(frameWindow, true));
+		// The toggle lives in another tab's settings page, so its change only arrives as a storage event.
+		function onStorage() {
+			for (const id of framedTabIds.split(' ').filter(Boolean)) sendFrameConfig(id, running.length);
 		}
-		return () => detach.forEach((off) => off());
+		window.addEventListener('message', onMessage);
+		window.addEventListener('storage', onStorage);
+		return () => {
+			window.removeEventListener('message', onMessage);
+			window.removeEventListener('storage', onStorage);
+		};
 	});
 
 	// Browsers block audio until the page has been interacted with.
@@ -389,6 +460,8 @@
 				for (const id of [...everReady]) if (!live.has(id)) everReady.delete(id);
 				for (const id of [...forced]) if (!live.has(id)) forced.delete(id);
 				for (const id of [...loadedFrames]) if (!live.has(id)) loadedFrames.delete(id);
+				for (const id of [...frameSrc.keys()]) if (!live.has(id)) frameSrc.delete(id);
+				for (const id of [...mintFailed]) if (!live.has(id)) mintFailed.delete(id);
 				for (const id of [...stopping]) if (!live.has(id)) stopping.delete(id);
 				const nextAttention: Record<string, 'done' | 'waiting' | null> = {};
 				for (const inst of next) nextAttention[inst.id] = inst.attention;
@@ -486,16 +559,21 @@
 								active={inst.id === active}
 								initialOpen={inst.terminal_split === 1}
 							/>
-						{:else}
+						{:else if frameSrc.has(inst.id)}
 							<!-- code-server answers a terminal's OSC 52 through the Clipboard API, which
-							     Permissions Policy gates per-frame. -->
-							<iframe
-								bind:this={frames[inst.id]}
-								src={ideUrl(inst)}
-								title={inst.name}
-								allow="clipboard-read; clipboard-write"
-								onload={() => loadedFrames.add(inst.id)}
-							></iframe>
+							     Permissions Policy gates per-frame, and focuses its own editor on load,
+							     which a cross-origin frame may only do when granted. The sandbox keeps the
+							     frame's own origin but takes away navigating this shell. -->
+							{#key frameSrc.get(inst.id)}
+								<iframe
+									bind:this={frames[inst.id]}
+									src={frameSrc.get(inst.id)}
+									title={inst.name}
+									allow="clipboard-read; clipboard-write; focus-without-user-activation"
+									sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads allow-pointer-lock"
+									onload={() => loadedFrames.add(inst.id)}
+								></iframe>
+							{/key}
 						{/if}
 					{/if}
 					<!-- Two distinct waits: the health probe is unbounded and gets the override, the

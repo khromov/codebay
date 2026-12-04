@@ -182,6 +182,7 @@
 		avatar: avatars[0]!.name,
 		mode: cardMode,
 		terminal_split: 0,
+		origin_port: null,
 		git_branch: cardBranch ? branchName : null,
 		attention: cardAttention,
 		forwarded_ports: demoPorts,
@@ -236,6 +237,7 @@
 				avatar: avatars[i % avatars.length]!.name,
 				mode: tabMixModes && i % 2 === 1 ? 'terminal' : 'ide',
 				terminal_split: 0,
+				origin_port: null,
 				git_branch: 'main',
 				attention: null,
 				forwarded_ports: [],
@@ -587,8 +589,8 @@
 			</div>
 			<p class="demo-hint">
 				Click to select, double-click to rename. Arrow keys / Home / End move between tabs once one
-				has focus. The Alt+1–9 jump lives in AppShell rather than here, since it also installs
-				itself into the editor iframes — so it is inert in this demo.
+				has focus. The Alt+1–9 jump lives in AppShell rather than here, since it also listens for
+				the editor iframes' forwarded keys — so it is inert in this demo.
 			</p>
 			{#snippet controls()}
 				<label>

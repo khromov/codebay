@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test';
 import type { MochiEvent, MochiResolveFn } from 'mochi-framework';
 import * as config from './config.server.ts';
 import { basicAuth, wsUpgradeAllowed } from './auth.server.ts';
-import { PROXY_PREFIX, proxyRoutes } from './proxy.server.ts';
 
 const HOST = 'codebay.test';
 const ORIGIN = `http://${HOST}`;
@@ -63,11 +62,10 @@ async function run(req: Request): Promise<{ status: number; resolved: boolean; r
 	return { status: res.status, resolved, res };
 }
 
-// Terminal-mode instances reach ttyd over `/p/:id/ws`, the same proxy route the IDE uses for
-// code-server. Neither has auth of its own, so this gate is the only thing in front of a
-// writable shell — hence the "never reached the route" assertion on every rejection.
-const TERMINAL_WS = `${PROXY_PREFIX}/term1/ws`;
-const PROXY_HTTP = `${PROXY_PREFIX}/term1/`;
+// Any upgrade and any page on the manager origin; editors no longer live here (see
+// instance-origin.isolated.test.ts), but every rejection must still never reach the route.
+const TERMINAL_WS = '/api/instances/term1/logs';
+const PROXY_HTTP = '/settings';
 
 afterAll(() => setPassword(realConfig.BASIC_AUTH_PASSWORD));
 
@@ -205,15 +203,5 @@ describe('auth gate with a password set', () => {
 	test('the container bridge stays reachable without the app password', async () => {
 		const { resolved } = await run(request('/api/bridge/attention', { method: 'POST' }));
 		expect(resolved).toBe(true);
-	});
-});
-
-describe('proxy route wiring', () => {
-	// `Mochi.ws` routes are dispatched by Bun directly and never reach the handle chain. Moving
-	// the proxy onto one would silently unauthenticate every instance, terminal and IDE alike.
-	test('the proxy wildcard is a handle-wrapped route, not a Mochi.ws route', () => {
-		const route = proxyRoutes[`${PROXY_PREFIX}/:id/*`];
-		expect(route).toBeDefined();
-		expect(route).not.toHaveProperty('__mochiWs');
 	});
 });

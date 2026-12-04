@@ -5,6 +5,7 @@
 	import type { FitAddon } from '@xterm/addon-fit';
 	import RotateCw from '@lucide/svelte/icons/rotate-cw';
 	import { createOsc52Gate } from '../lib/osc52.ts';
+	import { surfaceUrl } from '../lib/surface.ts';
 
 	let {
 		id,
@@ -52,13 +53,19 @@
 		if (bytes[0] === OUTPUT) term?.write(bytes.subarray(1));
 	}
 
-	function connect() {
+	async function connect() {
 		const myGen = ++gen;
-		const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-		// Same-origin through the proxy, which forwards the required `tty` subprotocol to ttyd
-		// and passes the query string through untouched.
-		const query = arg ? `?arg=${encodeURIComponent(arg)}` : '';
-		const sock = new WebSocket(`${proto}//${location.host}/p/${id}/ws${query}`, ['tty']);
+		// ttyd sits on the instance's own origin, which only a fresh single-use ticket opens; the
+		// relay there forwards the required `tty` subprotocol and the `?arg=` session selector.
+		let url: string;
+		try {
+			url = await surfaceUrl(id, 'socket', arg);
+		} catch {
+			if (gen === myGen && !disposed) retry = setTimeout(connect, 1000);
+			return;
+		}
+		if (gen !== myGen || disposed) return;
+		const sock = new WebSocket(url, ['tty']);
 		ws = sock;
 		sock.binaryType = 'arraybuffer';
 		sock.onopen = () => {
@@ -102,7 +109,7 @@
 			if (started || disposed) return;
 			started = true;
 			fitSafe();
-			connect();
+			void connect();
 			if (active && focus) term?.focus();
 		};
 
@@ -228,7 +235,7 @@
 				attributes: true,
 				attributeFilter: ['data-theme']
 			});
-			connect();
+			void connect();
 			if (active && focus) term.focus();
 		})();
 

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
@@ -21,6 +22,7 @@ import {
 	getInstance,
 	getOption,
 	getRun,
+	setOption,
 	openRunFor,
 	openRuns,
 	insertForward,
@@ -60,7 +62,11 @@ import {
 import { writeContainerFile } from './container-files.server.ts';
 import { execInContainer, type ExecTarget } from './exec.server.ts';
 import { clearAttention, getAttention } from './bridge.server.ts';
-import { proxyPathFor } from './proxy.server.ts';
+import {
+	instanceOriginMode,
+	listenForInstance,
+	stopListeningForInstance
+} from './instance-origin.server.ts';
 import { resolveInjectionStages } from './injections.server.ts';
 import { cloneRepo, readGitBranch } from './git.server.ts';
 import { isRepoUrl, parseRepoUrl } from './repo-url.ts';
@@ -77,7 +83,7 @@ import {
 } from './health.server.ts';
 import { runCapturePass, stopLogCapture, syncLogCapture } from './log-capture.server.ts';
 import { currentRunSummaries, runSummary, setRunChangeHook, stopRun } from './agent-runs.server.ts';
-import { isHostPortBindable, pickBindablePort } from './ports.server.ts';
+import { isHostPortBindable, pickBindablePortAvoiding } from './ports.server.ts';
 import { pickAvatar, pickUniqueAvatar } from '../avatars/pick.server.ts';
 import { uploadEnabled } from './uploads.server.ts';
 import type { ServerWebSocket } from 'bun';
@@ -95,12 +101,14 @@ import {
 const effectiveAvatarName = (row: InstanceRow): string => row.avatar ?? pickAvatar(row.id).name;
 
 /**
- * `bridge_token` authenticates the no-Basic-Auth `/api/bridge/` endpoint, so it must never reach the
- * browser — every row handed to a route goes through here. Also resolves the avatar name so the
+ * `bridge_token` authenticates the no-Basic-Auth `/api/bridge/` endpoint and `surface_secret` the
+ * published editor port, so neither may reach the browser — every row handed to a route goes through here. Also resolves the avatar name so the
  * client renders by name (`findAvatar`) and never needs a hash function of its own.
  */
-export function sanitizeInstance(row: InstanceRow): Omit<InstanceRow, 'bridge_token'> {
-	const { bridge_token: _token, ...rest } = row;
+export function sanitizeInstance(
+	row: InstanceRow
+): Omit<InstanceRow, 'bridge_token' | 'surface_secret'> {
+	const { bridge_token: _token, surface_secret: _secret, ...rest } = row;
 	return { ...rest, avatar: effectiveAvatarName(row) };
 }
 
@@ -152,7 +160,11 @@ let secretValuesCache: string[] | null = null;
 
 function getSecretValues(): string[] {
 	if (secretValuesCache === null) {
-		secretValuesCache = customEnvVarValues()
+		// The surface secrets ride `docker run -e` too, which the devcontainer CLI echoes into the log.
+		const surfaceSecrets = allInstances().flatMap((r) =>
+			r.surface_secret ? [r.surface_secret] : []
+		);
+		secretValuesCache = [...customEnvVarValues(), ...surfaceSecrets]
 			.filter((v) => v.length >= 4)
 			.sort((a, b) => b.length - a.length);
 	}
@@ -392,7 +404,30 @@ const RESERVATION_TTL_MS = 60_000;
 const globalForPorts = globalThis as unknown as { __codebayReservedPorts?: Map<number, number> };
 const reservedPorts: Map<number, number> = (globalForPorts.__codebayReservedPorts ??= new Map());
 
-async function allocatePort(): Promise<number> {
+/**
+ * A browser keeps an origin's service workers, storage and permissions after its instance is gone,
+ * so a port that once served an editor isn't handed to another browser-facing use while any other is free.
+ */
+const RETIRED_ORIGIN_PORTS_KEY = 'retired_origin_ports';
+
+function retiredOriginPorts(): Set<number> {
+	try {
+		const ports = JSON.parse(getOption(RETIRED_ORIGIN_PORTS_KEY) ?? '[]') as unknown[];
+		return new Set(ports.filter((p): p is number => Number.isInteger(p)));
+	} catch {
+		return new Set();
+	}
+}
+
+function retireOriginPort(port: number | null): void {
+	if (!port) return;
+	const ports = retiredOriginPorts();
+	ports.add(port);
+	setOption(RETIRED_ORIGIN_PORTS_KEY, JSON.stringify([...ports]));
+}
+
+/** `browserFacing`: an instance origin or a forward, i.e. a port the user's browser will load. */
+async function allocatePort(opts: { browserFacing?: boolean } = {}): Promise<number> {
 	const dbPorts = new Set(usedPorts());
 	// A container can outlive its DB row, so ask Docker what's actually published too.
 	const dockerPorts = new Set(await hostPortsInUse());
@@ -400,12 +435,48 @@ async function allocatePort(): Promise<number> {
 	for (const [port, reservedAt] of reservedPorts) {
 		if (dbPorts.has(port) || now - reservedAt > RESERVATION_TTL_MS) reservedPorts.delete(port);
 	}
-	const port = await pickBindablePort(
+	const { port, reused } = await pickBindablePortAvoiding(
 		[dbPorts, dockerPorts, new Set(reservedPorts.keys())],
+		opts.browserFacing ? retiredOriginPorts() : new Set(),
 		isHostPortBindable
 	);
+	if (reused) {
+		console.warn(
+			`⚠ Reusing port ${port}, which once served a deleted instance's editor: every other port is taken, so the browser data that instance left on it carries over`
+		);
+	}
 	reservedPorts.set(port, now);
 	return port;
+}
+
+/**
+ * Port mode only: each instance's editor is served by its own manager listener, so its origin is
+ * distinct from the manager's and every sibling's. A port something else has since taken moves.
+ */
+async function ensureInstanceOrigin(row: InstanceRow): Promise<void> {
+	if (instanceOriginMode() !== 'port') return;
+	for (let attempt = 0; attempt < 3; attempt++) {
+		if (row.origin_port && listenForInstance(row.id, row.origin_port)) return;
+		const stale = row.origin_port;
+		retireOriginPort(stale);
+		row.origin_port = await allocatePort({ browserFacing: true });
+		updateInstance(row.id, { origin_port: row.origin_port });
+		if (stale)
+			console.warn(
+				`⚠ Instance ${row.id}: origin port ${stale} is taken, moving to ${row.origin_port}`
+			);
+	}
+	console.warn(`⚠ Instance ${row.id}: could not bind an origin port; its editor is unreachable`);
+}
+
+/** Boot-time: rows that predate per-instance origins get a port here, the rest get their listener back. */
+export async function ensureInstanceOrigins(): Promise<number[]> {
+	const ports: number[] = [];
+	for (const row of allInstances()) {
+		await ensureInstanceOrigin(row);
+		if (row.origin_port) ports.push(row.origin_port);
+	}
+	return ports;
 }
 
 async function assertDir(path: string): Promise<void> {
@@ -472,7 +543,7 @@ async function seedDeclaredPorts(row: InstanceRow): Promise<void> {
 	const existing = new Set(listForwards(row.id).map((f) => f.container_port));
 	for (const containerPort of await readDeclaredContainerPorts(row.workspace_path)) {
 		if (existing.has(containerPort)) continue;
-		const hostPort = await allocatePort();
+		const hostPort = await allocatePort({ browserFacing: true });
 		insertForward({
 			instance_id: row.id,
 			container_port: containerPort,
@@ -545,6 +616,12 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		// and it has to be mounted *after* the drain above, or a rebuild would restore a stale mirror.
 		const mirrorDir = claudeMirrorDir(row.id);
 		mkdirSync(mirrorDir, { recursive: true });
+		if (!row.surface_secret) {
+			// Minted here rather than at creation so a row that predates it gets one on its next rebuild.
+			row.surface_secret = randomBytes(32).toString('hex');
+			updateInstance(row.id, { surface_secret: row.surface_secret });
+			invalidateSecretValues();
+		}
 		const { imageSource, configPath, overrideConfigPath } = await writeOverrideConfig(
 			row.workspace_path,
 			row.host_port,
@@ -553,7 +630,8 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 			row.mode,
 			getClaudePermissionMode(),
 			customEnvVarsConfig()?.vars ?? [],
-			mirrorDir
+			mirrorDir,
+			row.surface_secret
 		);
 		updateInstance(row.id, { image_source: imageSource });
 
@@ -642,7 +720,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		updateInstance(row.id, { status: 'running' });
 		row.status = 'running';
 
-		appendLog(row.id, `\n✓ Instance running — open it via the proxy at ${proxyPathFor(row.id)}\n`);
+		appendLog(row.id, `\n✓ Instance running — open it from the Codebay dashboard\n`);
 		triggerReconcile();
 	} catch (err) {
 		// The launcher waits minutes for the sentinel, so a boot that will never write it must say so.
@@ -706,6 +784,8 @@ export async function createInstance(
 	const folderName =
 		base.toLowerCase() === basename(claudeMirrorDir(id)) ? `${base}-workspace` : base;
 	const hostPort = await allocatePort();
+	const originPort =
+		instanceOriginMode() === 'port' ? await allocatePort({ browserFacing: true }) : null;
 	const row: InstanceRow = {
 		id,
 		name: uniqueName(name?.trim() || base),
@@ -725,9 +805,12 @@ export async function createInstance(
 		mode: opts.mode ?? getDefaultMode(),
 		terminal_split: 0,
 		// Born under the separate-config scheme, so there is never a legacy injection to undo.
-		config_migrated: 1
+		config_migrated: 1,
+		origin_port: originPort,
+		surface_secret: null
 	};
 	insertInstance(row);
+	await ensureInstanceOrigin(row);
 	// Strip the de-dup `#2` suffix so the recent-folders list keeps the base name.
 	recordFolder(source, row.name.replace(/ #\d+$/, ''));
 	triggerReconcile();
@@ -843,7 +926,7 @@ export async function addForwardedPort(id: string, containerPort: number): Promi
 	insertForward({
 		instance_id: id,
 		container_port: containerPort,
-		host_port: await allocatePort(),
+		host_port: await allocatePort({ browserFacing: true }),
 		created_at: Date.now()
 	});
 	triggerReconcile();
@@ -987,6 +1070,8 @@ export async function deleteInstance(id: string): Promise<void> {
 	await rm(join(INSTANCES_DIR, id), { recursive: true, force: true });
 	deleteForwards(id);
 	deleteInstanceRow(id);
+	stopListeningForInstance(id);
+	retireOriginPort(row.origin_port);
 	registry.delete(id);
 	clearAttention(id);
 	triggerReconcile();

@@ -81,7 +81,8 @@ import {
 } from './lib/mcp-auth.server.ts';
 import { clearAttention, setAttention } from './lib/bridge.server.ts';
 import { timingSafeEqualStr } from './lib/crypto.server.ts';
-import { proxyRoutes } from './lib/proxy.server.ts';
+import { surfaceUrl } from './lib/instance-origin.server.ts';
+import { sessionClearCookie } from './lib/capability.server.ts';
 import { runDetail, runTimeline } from './lib/agent-runs.server.ts';
 import { PR_ATTRIBUTION_KEY, prAttributionEnabled } from './lib/sandbox-ops.server.ts';
 import { mcpRoutes } from './mcp/routes.server.ts';
@@ -686,9 +687,30 @@ export const routes: Record<string, MochiRouteValue> = {
 		instance: sanitizeInstance(await stopInstance(params.id!))
 	})),
 
-	'/api/instances/:id/delete': mutationRoute('POST', async ({ params }) => {
-		await deleteInstance(params.id!);
-		return { ok: true };
+	'/api/instances/:id/delete': Mochi.api(async ({ method, params }) => {
+		if (method !== 'POST') return apiError(405, 'Method Not Allowed');
+		try {
+			await deleteInstance(params.id!);
+		} catch (err) {
+			return apiError(400, (err as Error).message);
+		}
+		// Instance cookies ride every request to this host, so a dead one shouldn't linger.
+		return json({ ok: true }, { headers: { 'set-cookie': sessionClearCookie(params.id!) } });
+	}),
+
+	// The editor lives on its own origin, so the shell needs a single-use ticket to reach it;
+	// the ticket is minted here, behind Basic Auth and the CSRF header guard.
+	'/api/instances/:id/surface': mutationRoute('POST', async ({ params, request }) => {
+		const body = (await request.json().catch(() => null)) as {
+			kind?: string;
+			arg?: string;
+		} | null;
+		const row = getInstance(params.id!);
+		if (!row) throw new Error('Instance not found');
+		if (body?.kind !== 'frame' && body?.kind !== 'socket')
+			throw new Error('kind must be frame or socket');
+		const arg = typeof body.arg === 'string' && body.arg ? body.arg : undefined;
+		return { url: surfaceUrl(request, row, body.kind, arg) };
 	}),
 
 	// GET-only, so the CSRF header guard doesn't apply; the Basic Auth gate still does.
@@ -763,8 +785,6 @@ export const routes: Record<string, MochiRouteValue> = {
 			ws.data.user.unsub?.();
 		}
 	}),
-
-	...proxyRoutes,
 
 	...mcpRoutes,
 

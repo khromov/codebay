@@ -317,12 +317,22 @@ function codeServerLaunch(blockingExtInstall: boolean): string {
 		// below), so a cmdline guard would skip the launch every time. Bracketing can't escape it
 		// either — the payload text itself matches.
 		`(exec 3<>/dev/tcp/127.0.0.1/${CODE_SERVER_PORT}) 2>/dev/null || ` +
-		`nohup code-server --bind-addr 0.0.0.0:${CODE_SERVER_PORT} --auth none ` +
+		// A container that predates the surface secret has no switch, so a relaunch keeps it working.
+		`nohup code-server --bind-addr 0.0.0.0:${CODE_SERVER_PORT} --auth \${${SURFACE_AUTH_ENV}:-none} ` +
 		`--disable-workspace-trust \\"$PWD\\" >/tmp/code-server.log 2>&1 &` +
 		(blockingExtInstall ? '' : ` ${CODE_SERVER_INSTALL_EXT}`) +
 		`"`
 	);
 }
+
+/** ttyd's Basic-auth user name; the per-instance surface secret is the password. */
+export const SURFACE_USER = 'codebay';
+
+/** Carries the secret to ttyd's launcher. */
+const SURFACE_SECRET_ENV = 'CODEBAY_SURFACE_SECRET';
+
+/** Switches code-server's launcher to password auth only where `HASHED_PASSWORD` is also baked in. */
+const SURFACE_AUTH_ENV = 'CODEBAY_SURFACE_AUTH';
 
 /** Staged next to the config; ttyd runs it as its command so the nested quoting stays in a real file. */
 const TTYD_LAUNCH_SCRIPT_FILE = 'codebay-terminal.sh';
@@ -371,6 +381,8 @@ const TTYD_LAUNCH =
 	// --url-arg forwards the connection URL's `?arg=` into the launcher's argv, so one ttyd serves
 	// both the Claude session and the split view's scratch shell (--writable is covered above).
 	`nohup ttyd --port ${TTYD_PORT} --writable --url-arg ` +
+	// ttyd takes its credential only on argv; unset (a pre-secret container) leaves it open as before.
+	`\${${SURFACE_SECRET_ENV}:+-c ${SURFACE_USER}:$${SURFACE_SECRET_ENV}} ` +
 	`bash \\"$PWD/.devcontainer/${TTYD_LAUNCH_SCRIPT_FILE}\\" >/tmp/ttyd.log 2>&1 &"`;
 
 /**
@@ -611,7 +623,8 @@ export async function writeOverrideConfig(
 	mode: InstanceMode = 'ide',
 	permissionMode: ClaudePermissionMode = 'default',
 	envVars: { name: string; value: string }[] = [],
-	claudeRestoreDir: string | null = null
+	claudeRestoreDir: string | null = null,
+	surfaceSecret: string | null = null
 ): Promise<{ imageSource: string; configPath: string | null; overrideConfigPath: string }> {
 	const isTerminal = mode === 'terminal';
 	const canonical = findDevcontainerConfig(workspaceDir);
@@ -660,7 +673,14 @@ export async function writeOverrideConfig(
 		...(config.features ?? {}),
 		...(isTerminal
 			? { [ttydFeatureKey]: {} }
-			: { [CODE_SERVER_FEATURE]: { host: '0.0.0.0', port: CODE_SERVER_PORT, auth: 'none' } }),
+			: {
+					[CODE_SERVER_FEATURE]: {
+						host: '0.0.0.0',
+						port: CODE_SERVER_PORT,
+						// The feature's own entrypoint may bind the port before the launcher does.
+						auth: surfaceSecret ? 'password' : 'none'
+					}
+				}),
 		[tmuxFeatureKey]: {},
 		...(needsClaude ? { [GITHUB_CLI_FEATURE]: {} } : {}),
 		...(!hadConfig
@@ -672,8 +692,8 @@ export async function writeOverrideConfig(
 
 	const servedPort = isTerminal ? TTYD_PORT : CODE_SERVER_PORT;
 	// Rendered from scratch rather than merged, so removing a forward actually drops its mapping.
-	// The served port stays loopback even under HOST=0.0.0.0 — neither code-server nor ttyd has
-	// auth of its own, so the LAN reaches it only through the Basic-Auth-gated /p/:id/ proxy.
+	// The served port stays loopback even under HOST=0.0.0.0: browsers reach it only through the
+	// instance origin, and the surface secret keeps anything else on this host out.
 	config.appPort = [
 		`127.0.0.1:${hostPort}:${servedPort}`,
 		...forwards.map((f) => `${PUBLISH_HOST}:${f.host_port}:${f.container_port}`)
@@ -695,6 +715,16 @@ export async function writeOverrideConfig(
 		config.containerEnv = {
 			...(config.containerEnv ?? {}),
 			...Object.fromEntries(envVars.map((v) => [v.name, v.value]))
+		};
+	}
+	if (surfaceSecret) {
+		// Last, so neither the project nor a configured env var can unset the surface's credential.
+		config.containerEnv = {
+			...(config.containerEnv ?? {}),
+			...(isTerminal
+				? { [SURFACE_SECRET_ENV]: surfaceSecret }
+				: // code-server compares its session cookie to a non-argon2 HASHED_PASSWORD verbatim.
+					{ HASHED_PASSWORD: surfaceSecret, [SURFACE_AUTH_ENV]: 'password' })
 		};
 	}
 

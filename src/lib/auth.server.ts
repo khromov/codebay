@@ -81,7 +81,7 @@ export const basicAuth: Handle = async ({ event, resolve }) => {
 
 	if (tokenAuthenticated(path)) return resolve(event);
 
-	// Covers the `/p/:id/*` proxy relay only; `Mochi.ws` routes call `wsUpgradeAllowed` themselves.
+	// No relay is mounted here any more, so this only guards a stray upgrade; `Mochi.ws` routes call `wsUpgradeAllowed` themselves.
 	if (
 		event.request.headers.get('upgrade')?.toLowerCase() === 'websocket' &&
 		!wsOriginOk(event.request)

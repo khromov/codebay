@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { ideUrl, type Instance, type InstanceHealth } from '../types.ts';
+	import type { Instance, InstanceHealth } from '../types.ts';
+	import { openEditorWindow } from '../lib/surface.ts';
 	import ArrowLeft from '@lucide/svelte/icons/arrow-left';
 	import ArrowUpRight from '@lucide/svelte/icons/arrow-up-right';
 	import HealthBox from './HealthBox.svelte';
@@ -88,7 +89,13 @@
 		})
 	);
 
-	const url = $derived(instance ? ideUrl(instance) : '#');
+	// The shell is the no-JS fallback; with JS, an IDE opens on its own origin, full-window.
+	function openStandalone(e: MouseEvent) {
+		if (!instance || instance.mode === 'terminal') return;
+		if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+		e.preventDefault();
+		openEditorWindow(instance.id, (err) => toast.error(err.message));
+	}
 
 	let newPort = $state('');
 	let portError = $state<string | null>(null);
@@ -227,7 +234,13 @@
 				{restarting || building ? 'Restarting…' : 'Restart container'}
 			</button>
 		</form>
-		<a class="open" href={url} target="_blank" rel="noopener">
+		<a
+			class="open"
+			href="/ide/{instance.id}"
+			target="_blank"
+			rel="noopener"
+			onclick={openStandalone}
+		>
 			Open in new tab <ArrowUpRight size={15} />
 		</a>
 	{/if}

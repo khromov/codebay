@@ -1,5 +1,4 @@
 import { getRequestContext, type Handle } from 'mochi-framework';
-import { PROXY_PREFIX } from './proxy.server.ts';
 
 /** Anything but an explicit choice is left untouched, so the CSS falls through to `prefers-color-scheme`. */
 export function injectThemeAttribute(html: string, cookieValue: string | undefined): string {
@@ -18,9 +17,6 @@ export const themeHandle: Handle = ({ event, resolve }) =>
 			} catch {
 				return html;
 			}
-			// `data-theme` is only meaningful to Codebay's own stylesheet; injecting it into a
-			// proxied code-server document would rewrite HTML that isn't ours, so leave it alone.
-			if (ctx.url.pathname.startsWith(PROXY_PREFIX + '/')) return html;
 			return injectThemeAttribute(html, ctx.cookies.get('theme'));
 		}
 	});

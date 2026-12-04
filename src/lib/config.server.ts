@@ -98,6 +98,13 @@ export const TRUSTED_ORIGINS = (process.env.TRUSTED_ORIGINS || '')
 	.filter(Boolean);
 
 /**
+ * Opt-in for reverse proxies, e.g. `https://{id}.codebay.example.com`: every instance origin is
+ * then served by one listener on INSTANCE_PORT, keyed by Host. Unset, each instance gets its own port.
+ */
+export const INSTANCE_ORIGIN = process.env.INSTANCE_ORIGIN?.trim() || '';
+export const INSTANCE_PORT = Number(process.env.INSTANCE_PORT) || PORT + 1;
+
+/**
  * Set to skip host-credential discovery, e.g. on a server with no Keychain.
  * A token entered in Settings still outranks these; see the credential injections.
  */
@@ -128,9 +135,15 @@ export function parseCopyIgnore(raw: string): Set<string> {
 /** When unset, the docker/devcontainer CLIs resolve the current Docker context themselves. */
 export const DOCKER_HOST = process.env.DOCKER_HOST?.trim() || '';
 
+/** The CLI expands a project's `${localEnv:…}`, and the project file is writable from inside its container. */
+const MANAGER_ONLY_ENV = ['MOCHI_KEY', 'BASIC_AUTH_PASSWORD'];
+
 /** Keeps spawned `docker`/`devcontainer` processes pointed at the same daemon we use. */
 export function dockerEnv(): Record<string, string | undefined> {
-	return DOCKER_HOST ? { ...process.env, DOCKER_HOST } : process.env;
+	const env: Record<string, string | undefined> = { ...process.env };
+	if (DOCKER_HOST) env.DOCKER_HOST = DOCKER_HOST;
+	for (const name of MANAGER_ONLY_ENV) delete env[name];
+	return env;
 }
 
 /**

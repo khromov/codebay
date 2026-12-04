@@ -71,6 +71,8 @@ function seed(overrides: Partial<InstanceRow> = {}): InstanceRow {
 		mode: 'ide',
 		terminal_split: 0,
 		config_migrated: 1,
+		origin_port: null,
+		surface_secret: null,
 		...overrides
 	};
 	insertInstance(row);

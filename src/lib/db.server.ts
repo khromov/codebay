@@ -38,6 +38,10 @@ export interface InstanceRow {
 	terminal_split: number;
 	/** 0 until the legacy in-place config injection has been checked/undone; new rows start at 1. */
 	config_migrated: number;
+	/** The manager's own listener port that serves this instance's editor as its own origin. */
+	origin_port: number | null;
+	/** Credential the published surface port demands, so only the manager's proxy can use it. */
+	surface_secret: string | null;
 }
 
 export interface PortForwardRow {
@@ -68,8 +72,8 @@ export function closeDb(): void {
 export function insertInstance(row: InstanceRow): void {
 	db.query(
 		`INSERT INTO instances
-       (id, name, source_path, workspace_path, host_port, container_id, remote_workspace_folder, status, error, created_at, bridge_token, remote_user, image_source, avatar, mode, terminal_split, config_migrated)
-     VALUES ($id, $name, $source_path, $workspace_path, $host_port, $container_id, $remote_workspace_folder, $status, $error, $created_at, $bridge_token, $remote_user, $image_source, $avatar, $mode, $terminal_split, $config_migrated)`
+       (id, name, source_path, workspace_path, host_port, container_id, remote_workspace_folder, status, error, created_at, bridge_token, remote_user, image_source, avatar, mode, terminal_split, config_migrated, origin_port, surface_secret)
+     VALUES ($id, $name, $source_path, $workspace_path, $host_port, $container_id, $remote_workspace_folder, $status, $error, $created_at, $bridge_token, $remote_user, $image_source, $avatar, $mode, $terminal_split, $config_migrated, $origin_port, $surface_secret)`
 	).run({
 		$id: row.id,
 		$name: row.name,
@@ -87,7 +91,9 @@ export function insertInstance(row: InstanceRow): void {
 		$avatar: row.avatar,
 		$mode: row.mode,
 		$terminal_split: row.terminal_split,
-		$config_migrated: row.config_migrated
+		$config_migrated: row.config_migrated,
+		$origin_port: row.origin_port,
+		$surface_secret: row.surface_secret
 	});
 }
 
@@ -100,9 +106,11 @@ export function allInstances(): InstanceRow[] {
 }
 
 export function usedPorts(): number[] {
-	// Both tables publish host ports, so allocation has to see the union of them.
+	// Every one of these is a host port someone binds, so allocation has to see the union of them.
 	const rows = db
-		.query('SELECT host_port FROM instances UNION SELECT host_port FROM port_forwards')
+		.query(
+			'SELECT host_port FROM instances UNION SELECT origin_port FROM instances WHERE origin_port IS NOT NULL UNION SELECT host_port FROM port_forwards'
+		)
 		.all() as { host_port: number }[];
 	return rows.map((r) => r.host_port);
 }
@@ -152,7 +160,11 @@ const UPDATABLE_COLUMNS = [
 	'terminal_split',
 	'config_migrated',
 	// Reassigned when a rebuild finds the recorded port taken over on the host.
-	'host_port'
+	'host_port',
+	// Assigned lazily for rows that predate per-instance origins, or moved off a taken port.
+	'origin_port',
+	// Minted on the first rebuild of a row that predates it.
+	'surface_secret'
 ] as const;
 
 type UpdatableColumn = (typeof UPDATABLE_COLUMNS)[number];

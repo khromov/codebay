@@ -2,7 +2,8 @@ import { Mochi, sequence, silenceInternalRoutes } from 'mochi-framework';
 import { routes } from './routes.ts';
 import { basicAuth, tokenAuthenticated } from './lib/auth.server.ts';
 import { themeHandle } from './lib/theme.server.ts';
-import { PROXY_PREFIX } from './lib/proxy.server.ts';
+import { listenHostMode } from './lib/instance-origin.server.ts';
+import { ensureInstanceOrigins } from './lib/instances.server.ts';
 import { resumeRuns } from './lib/agent-runs.server.ts';
 import { warnIfBuildStale } from './lib/build-freshness.server.ts';
 import { LOCK_STALE_MS, acquireDataDirLock } from './lib/data-dir-lock.server.ts';
@@ -12,6 +13,8 @@ import {
 	BASIC_AUTH_PASSWORD,
 	DATA_DIR,
 	HOST,
+	INSTANCE_ORIGIN,
+	INSTANCE_PORT,
 	PORT,
 	PUBLIC_ORIGIN,
 	TRUSTED_ORIGINS,
@@ -78,21 +81,30 @@ await Mochi.serve({
 			if (kept == null) {
 				return null;
 			}
-			if (ctx.source.name === 'ws:message' && ctx.path.startsWith(PROXY_PREFIX + '/')) {
-				return null;
-			}
 			// A line per Claude hook event or JSON-RPC frame is noise, and each would print its token.
 			if (tokenAuthenticated(ctx.path)) {
 				return null;
 			}
 			return kept;
-		},
-		// Dormant while trailingSlash is off, but keeps code-server's subpath safe if it returns.
-		'trailingSlash:redirect': (computed, { url }) =>
-			url.pathname.startsWith(PROXY_PREFIX + '/') ? null : computed
+		}
 	},
 	routes
 });
+
+// After Mochi.serve, so a taken manager port fails the boot before any instance listener binds.
+if (INSTANCE_ORIGIN) {
+	listenHostMode();
+	console.log(`Instance editors: ${INSTANCE_ORIGIN} → listening on ${HOST}:${INSTANCE_PORT}`);
+} else {
+	const ports = await ensureInstanceOrigins();
+	// Anyone reaching this UI through a single forwarded port needs these forwarded too.
+	if (ports.length) console.log(`Instance editors are served on ports ${ports.join(', ')}`);
+	if (PUBLIC_ORIGIN.startsWith('https:')) {
+		console.warn(
+			'⚠ PUBLIC_ORIGIN is https, but each instance editor is served on its own plain-http port, which an https page cannot frame. Set INSTANCE_ORIGIN (see the README).'
+		);
+	}
+}
 
 const url = 'http://localhost:' + PORT;
 console.log(`codebay v${APP_VERSION} — server running at ${url} (bound to ${HOST})`);
