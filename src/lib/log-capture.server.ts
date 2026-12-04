@@ -221,14 +221,49 @@ interface CaptureDeps {
 	mirrorDir?: string;
 }
 
+interface PassLimits {
+	fetches: number;
+	ms: number;
+}
+
+// Pinned to globalThis like the capture timers, so a hot reload can't start a pass beside one in flight.
+const globalForPasses = globalThis as unknown as {
+	__codebayCapturePasses?: Map<string, Promise<unknown>>;
+	__codebayCaptureDrains?: Map<string, number>;
+};
+/** The pass each instance is running or queued behind: two at once would both append the same delta. */
+const passes: Map<string, Promise<unknown>> = (globalForPasses.__codebayCapturePasses ??=
+	new Map());
+/** Drains queued per instance, which a running pass yields to at its next fetch. */
+const drainsQueued: Map<string, number> = (globalForPasses.__codebayCaptureDrains ??= new Map());
+
+function enqueue(id: string, run: () => Promise<boolean>): Promise<boolean> {
+	const pass = (passes.get(id) ?? Promise.resolve()).then(run);
+	const settled = pass.catch(() => undefined);
+	passes.set(id, settled);
+	void settled.then(() => {
+		if (passes.get(id) === settled) passes.delete(id);
+	});
+	return pass;
+}
+
 /**
- * One extraction pass: manifest → plan deltas → fetch → append/roll over host mirrors → index.
- * Resolves false when the container could not be read, which is how `tick` detects a dead chain.
+ * One extraction pass: manifest → plan deltas → fetch → append/roll over host mirrors → index,
+ * queued behind any pass already in flight for the instance. Resolves false when the container
+ * could not be read, which is how `tick` detects a dead chain.
  */
-export async function runCapturePass(
+export function runCapturePass(
 	row: InstanceRow,
 	deps: CaptureDeps = {},
-	limits: { fetches: number; ms: number } = { fetches: PASS_MAX_FETCHES, ms: Infinity }
+	limits: PassLimits = { fetches: PASS_MAX_FETCHES, ms: Infinity }
+): Promise<boolean> {
+	return enqueue(row.id, () => capturePass(row, deps, limits));
+}
+
+async function capturePass(
+	row: InstanceRow,
+	deps: CaptureDeps,
+	limits: PassLimits
 ): Promise<boolean> {
 	if (!row.container_id) return false;
 	const exec = deps.exec ?? execInContainer;
@@ -247,7 +282,11 @@ export async function runCapturePass(
 	mkdirSync(logsDir, { recursive: true });
 	const deadline = Date.now() + limits.ms;
 	// Re-planned against the mirror after every fetch, so a backlog bigger than one budget drains in order.
-	for (let fetches = 0; fetches < limits.fetches && Date.now() < deadline; fetches++) {
+	for (
+		let fetches = 0;
+		fetches < limits.fetches && Date.now() < deadline && !drainsQueued.has(row.id);
+		fetches++
+	) {
 		const jobs = planFetch(row.id, manifest, (rel) => sizeOnDisk(join(mirrorDir, rel)));
 		if (!jobs.length) break;
 		const args = ['fetch'];
@@ -287,9 +326,18 @@ export async function runCapturePass(
 	return true;
 }
 
-/** The pass a stop, delete or rebuild runs before the container (and its unmirrored history) goes. */
+/**
+ * The pass a stop, delete or rebuild runs before the container (and its unmirrored history) goes;
+ * the pass ahead of it stops at its next fetch, so a stop never waits out a whole backlog first.
+ */
 export function drainCapture(row: InstanceRow, deps: CaptureDeps = {}): Promise<boolean> {
-	return runCapturePass(row, deps, { fetches: Infinity, ms: DRAIN_MAX_MS });
+	drainsQueued.set(row.id, (drainsQueued.get(row.id) ?? 0) + 1);
+	return enqueue(row.id, () => {
+		const left = drainsQueued.get(row.id)! - 1;
+		if (left) drainsQueued.set(row.id, left);
+		else drainsQueued.delete(row.id);
+		return capturePass(row, deps, { fetches: Infinity, ms: DRAIN_MAX_MS });
+	});
 }
 
 interface Capture {

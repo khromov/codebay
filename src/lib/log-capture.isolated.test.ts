@@ -10,7 +10,7 @@ import {
 	writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { InstanceRow } from './db.server.ts';
 import { EXEC_OUTPUT_MAX_BYTES, execInContainer } from './exec.server.ts';
 import {
@@ -493,5 +493,147 @@ describe('runCapturePass', () => {
 			error: 'no such container'
 		})) as typeof execInContainer;
 		expect(await runCapturePass(row(), { exec, logsDir, mirrorDir })).toBe(false);
+	});
+});
+
+describe('one capture pass at a time per instance', () => {
+	const SESS = `${CFG}/projects/enc/s1.jsonl`;
+	const made: string[] = [];
+	afterEach(() => {
+		for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true });
+	});
+
+	function scratch(): { logsDir: string; mirrorDir: string } {
+		const logsDir = mkdtempSync(join(tmpdir(), 'codebay-logs-'));
+		const mirrorDir = mkdtempSync(join(tmpdir(), 'codebay-mirror-'));
+		made.push(logsDir, mirrorDir);
+		return { logsDir, mirrorDir };
+	}
+
+	/** Holds each fetch until a second one arrives (or briefly, if none can), so racing passes overlap. */
+	function overlappingExec(files: Map<string, Buffer>): typeof execInContainer {
+		const inner = fakeExec(files);
+		let release: (() => void) | null = null;
+		return (async (target, opts) => {
+			if (opts.script.includes('__CODEBAY_FETCH__')) {
+				if (release) {
+					release();
+					release = null;
+				} else {
+					await new Promise<void>((resolve) => {
+						const timer = setTimeout(() => {
+							release = null;
+							resolve();
+						}, 50);
+						release = () => {
+							clearTimeout(timer);
+							resolve();
+						};
+					});
+				}
+			}
+			return inner(target, opts);
+		}) as typeof execInContainer;
+	}
+
+	/** Every file in the flat archive, so a junk roll-over generation shows up as an extra name. */
+	const archiveNames = (logsDir: string) => readdirSync(logsDir).sort();
+
+	test('a final drain racing a periodic pass appends each byte once', async () => {
+		const { logsDir, mirrorDir } = scratch();
+		const mirror = join(mirrorDir, 'projects', 'enc', 's1.jsonl');
+		const archive = join(logsDir, 'transcript-inst1-s1.jsonl');
+		// Already captured up to line1; line2 is the delta both passes see.
+		mkdirSync(dirname(mirror), { recursive: true });
+		writeFileSync(mirror, 'line1\n');
+		writeFileSync(archive, 'line1\n');
+		const files = new Map<string, Buffer>([[SESS, Buffer.from('line1\nline2\n')]]);
+		const deps = { exec: overlappingExec(files), logsDir, mirrorDir };
+
+		await Promise.all([runCapturePass(row(), deps), drainCapture(row(), deps)]);
+
+		expect(readFileSync(mirror, 'utf8')).toBe('line1\nline2\n');
+		expect(readFileSync(archive, 'utf8')).toBe('line1\nline2\n');
+		expect(archiveNames(logsDir)).toEqual(['index.json', 'transcript-inst1-s1.jsonl']);
+		// The queue lets go of an instance once it drains, so the pinned maps can't grow.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const pinned = globalThis as unknown as {
+			__codebayCapturePasses: Map<string, unknown>;
+			__codebayCaptureDrains: Map<string, number>;
+		};
+		expect(pinned.__codebayCapturePasses.has('inst1')).toBe(false);
+		expect(pinned.__codebayCaptureDrains.has('inst1')).toBe(false);
+	});
+
+	test('a drain cuts the periodic pass ahead of it short at its next fetch', async () => {
+		const { logsDir, mirrorDir } = scratch();
+		// A container handing over one byte per fetch, so the periodic pass alone would run all its fetches.
+		const claimed = PASS_MAX_FETCHES + 10;
+		let fetches = 0;
+		let fetchesBeforeDrain = -1;
+		let manifests = 0;
+		let drain: Promise<boolean> | undefined;
+		const exec = (async (_target, opts) => {
+			if (opts.script.includes('__CODEBAY_MANIFEST__')) {
+				if (++manifests === 2) fetchesBeforeDrain = fetches;
+				return {
+					ok: true,
+					stdout: ['__CODEBAY_MANIFEST__', CFG, `${SESS}\t${claimed}`].join('\n')
+				};
+			}
+			// The stop arrives while the periodic pass is on its second fetch.
+			if (++fetches === 2) drain = drainCapture(row(), deps);
+			const b64 = Buffer.from('c').toString('base64');
+			return {
+				ok: true,
+				stdout: ['__CODEBAY_FETCH__', `__CODEBAY_FILE__\t${SESS}`, b64, '__CODEBAY_END__'].join(
+					'\n'
+				)
+			};
+		}) as typeof execInContainer;
+		const deps = { exec, logsDir, mirrorDir };
+
+		await runCapturePass(row(), deps);
+		await drain;
+
+		expect(fetchesBeforeDrain).toBe(2);
+		expect(fetches).toBe(claimed);
+		expect(readFileSync(join(mirrorDir, 'projects', 'enc', 's1.jsonl'))).toHaveLength(claimed);
+	});
+
+	test('20 racing pairs over a multi-fetch backlog leave both copies byte-exact', async () => {
+		let corrupt = 0;
+		for (let trial = 0; trial < 20; trial++) {
+			const { logsDir, mirrorDir } = scratch();
+			const content = Buffer.alloc(FETCH_CHUNK_BYTES * 2 + 1000, 0x61 + (trial % 26));
+			const files = new Map<string, Buffer>([[SESS, content]]);
+			const inner = fakeExec(files);
+			// Random latency per exec, so the two passes interleave differently every trial.
+			const exec = (async (target, opts) => {
+				await new Promise((resolve) => setTimeout(resolve, Math.random() * 4));
+				return inner(target, opts);
+			}) as typeof execInContainer;
+			const deps = { exec, logsDir, mirrorDir };
+			await Promise.all([runCapturePass(row(), deps), drainCapture(row(), deps)]);
+			const mirror = readFileSync(join(mirrorDir, 'projects', 'enc', 's1.jsonl'));
+			const archive = readFileSync(join(logsDir, 'transcript-inst1-s1.jsonl'));
+			const extra = archiveNames(logsDir).length !== 2;
+			if (!mirror.equals(content) || !archive.equals(content) || extra) corrupt++;
+			for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true });
+		}
+		expect(corrupt).toBe(0);
+	}, 30_000);
+
+	test('a pass that throws does not stall the ones queued behind it', async () => {
+		const { logsDir, mirrorDir } = scratch();
+		const files = new Map<string, Buffer>([[SESS, Buffer.from('line1\n')]]);
+		const exec = (async () => {
+			throw new Error('docker went away');
+		}) as typeof execInContainer;
+		const failing = runCapturePass(row(), { exec, logsDir, mirrorDir });
+		const next = drainCapture(row(), { exec: fakeExec(files), logsDir, mirrorDir });
+		await expect(failing).rejects.toThrow('docker went away');
+		expect(await next).toBe(true);
+		expect(readFileSync(join(mirrorDir, 'projects', 'enc', 's1.jsonl'), 'utf8')).toBe('line1\n');
 	});
 });
