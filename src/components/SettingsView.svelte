@@ -2168,8 +2168,10 @@
 						<div class="name">Host environment variables</div>
 						<div class="desc">
 							Forward selected environment variables from this machine into every new container's
-							interactive shells. Values are read from this process's own environment at container
-							start and are never shown here or stored — only the variable names are saved.
+							interactive shells, and let a project's devcontainer.json read them with
+							<code>{'${localEnv:NAME}'}</code>. Values are read from this process's own environment
+							at container start and are never shown here or stored — only the variable names are
+							saved.
 						</div>
 					</div>
 				</div>

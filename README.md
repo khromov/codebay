@@ -27,6 +27,8 @@ The UI opens at `http://localhost:6969`. State (SQLite DB + per-instance workspa
 - `CODEBAY_GITHUB_TOKEN` — GitHub token to inject instead of reading `gh auth token` from the host
 - `DISABLE_OPEN_BROWSER=1` — skip opening the browser on startup
 
+The devcontainer CLI is started with an allowlisted environment (`PATH`, `HOME`, Docker/BuildKit/Compose, proxy, locale, CA-certificate and credential-helper variables), not codebay's own, so a project's `${localEnv:NAME}` (or a compose file's `${NAME}`) can't read secrets like `BASIC_AUTH_PASSWORD`. To let a project read another variable, add it under Settings → Host environment variables, which also forwards it into every container; the boot log names any variable a config asks for but doesn't get.
+
 ## MCP server
 
 Codebay can expose itself to other AI agents over [MCP](https://modelcontextprotocol.io), so an agent
