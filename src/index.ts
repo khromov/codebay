@@ -1,7 +1,7 @@
-import { Mochi, sequence, silenceInternalRoutes } from 'mochi-framework';
+import { Mochi, silenceInternalRoutes } from 'mochi-framework';
 import { routes } from './routes.ts';
-import { basicAuth, tokenAuthenticated } from './lib/auth.server.ts';
-import { themeHandle } from './lib/theme.server.ts';
+import { tokenAuthenticated } from './lib/auth.server.ts';
+import { appHandle } from './lib/handle.server.ts';
 import { PROXY_PREFIX } from './lib/proxy.server.ts';
 import { resumeRuns } from './lib/agent-runs.server.ts';
 import { warnIfBuildStale } from './lib/build-freshness.server.ts';
@@ -61,7 +61,7 @@ await Mochi.serve({
 	maxRequestBodySize: UPLOAD_MAX_BYTES,
 	development: process.env.MODE === 'development',
 	htmlShell: './src/shell.html',
-	handle: sequence(basicAuth, themeHandle),
+	handle: appHandle,
 	// Without a pinned origin, Mochi's CSRF check refuses every form POST in production.
 	proxy: {
 		origin: PUBLIC_ORIGIN
