@@ -89,6 +89,30 @@ describe('the /mcp gate', () => {
 		expect((await call({ body: INITIALIZE, token: next })).ok).toBe(true);
 	});
 
+	test('disabling revokes the token, so re-enabling never restores the old one', async () => {
+		setMcpEnabled(true);
+		const old = getMcpToken();
+		setMcpEnabled(false);
+		setMcpEnabled(true);
+		expect(getMcpToken()).not.toBe(old);
+		expect((await call({ body: INITIALIZE, token: old })).status).toBe(401);
+		expect((await call({ body: INITIALIZE })).ok).toBe(true);
+	});
+
+	test('enabling never revives a token an older version kept while disabled', () => {
+		setOption(MCP_ENABLED_KEY, '0');
+		setOption('mcp_token', 'cb_kept_while_off');
+		setMcpEnabled(true);
+		expect(getMcpToken()).not.toBe('cb_kept_while_off');
+	});
+
+	test('re-enabling while already on keeps the token clients hold', () => {
+		setMcpEnabled(true);
+		const current = getMcpToken();
+		setMcpEnabled(true);
+		expect(getMcpToken()).toBe(current);
+	});
+
 	test('mcpAuthOk rejects a Basic header, which is a different scheme entirely', () => {
 		const request = new Request('http://x/mcp', {
 			headers: { authorization: `Basic ${btoa(`admin:${getMcpToken()}`)}` }

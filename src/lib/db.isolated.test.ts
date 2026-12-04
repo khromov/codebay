@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 // Point the DB at a throwaway dir *before* importing db.server (config.server reads
 // DATA_DIR at module-eval time, and db.server opens the connection on import).
@@ -125,5 +125,37 @@ describe('updateInstance image_source + insert round-trip', () => {
 		expect(db.getInstance('no-avatar')?.avatar).toBeNull();
 		db.insertInstance({ ...makeInstance('has-avatar', 8104), avatar: 'octopus' });
 		expect(db.getInstance('has-avatar')?.avatar).toBe('octopus');
+	});
+});
+
+/** Opens the DB in a child Bun, since this process's handle is pinned to whichever DATA_DIR won. */
+function modesAfterOpen(dir: string): Record<string, number | null> {
+	const mod = resolve(import.meta.dir, 'db.server.ts');
+	const script =
+		`const { existsSync, statSync } = await import('node:fs');` +
+		`const db = await import(${JSON.stringify(mod)}); db.setOption('k', 'v');` +
+		`const d = process.env.DATA_DIR; const files = { dir: d, db: d + '/app.sqlite', wal: d + '/app.sqlite-wal', shm: d + '/app.sqlite-shm' };` +
+		`console.log(JSON.stringify(Object.fromEntries(Object.entries(files).map(([k, f]) => [k, existsSync(f) ? statSync(f).mode & 0o777 : null]))));`;
+	const res = Bun.spawnSync([process.execPath, '-e', script], {
+		cwd: dataDir,
+		env: { ...process.env, DATA_DIR: dir }
+	});
+	expect(res.exitCode).toBe(0);
+	return JSON.parse(res.stdout.toString().trim().split('\n').pop()!);
+}
+
+// Windows has no POSIX mode bits for these to assert on.
+describe.skipIf(process.platform === 'win32')('data dir permissions', () => {
+	test('a fresh DATA_DIR and its database are owner-only', () => {
+		const modes = modesAfterOpen(join(dataDir, 'fresh', 'state'));
+		expect(modes).toEqual({ dir: 0o700, db: 0o600, wal: 0o600, shm: 0o600 });
+	});
+
+	test('a data dir and database an older version left world-readable are narrowed on open', () => {
+		const dir = join(dataDir, 'legacy');
+		mkdirSync(dir, { mode: 0o755 });
+		writeFileSync(join(dir, 'app.sqlite'), '');
+		chmodSync(join(dir, 'app.sqlite'), 0o644);
+		expect(modesAfterOpen(dir)).toEqual({ dir: 0o700, db: 0o600, wal: 0o600, shm: 0o600 });
 	});
 });

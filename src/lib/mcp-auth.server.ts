@@ -17,8 +17,10 @@ export function mcpEnabled(): boolean {
 }
 
 export function setMcpEnabled(enabled: boolean): void {
+	// Off revokes and off→on re-mints, so an off/on cycle never revives a token — not even one an older version kept.
+	if (!enabled) setOption(MCP_TOKEN_KEY, '');
+	else if (!mcpEnabled()) regenerateMcpToken();
 	setOption(MCP_ENABLED_KEY, enabled ? '1' : '0');
-	if (enabled) getMcpToken();
 }
 
 function mint(): string {

@@ -1388,7 +1388,8 @@
 						<div class="desc">
 							Expose Codebay to other AI agents over MCP, so they can create sandboxes, run Claude
 							Code in them non-interactively and read back the result. Off by default; the endpoint
-							404s until you turn it on, then authenticates with the bearer token below.
+							404s until you turn it on, then authenticates with the bearer token below. Turning it
+							off revokes the token.
 						</div>
 					</div>
 				</div>

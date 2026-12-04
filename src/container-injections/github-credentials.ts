@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { GITHUB_TOKEN } from '../lib/config.server.ts';
 import { getOption } from '../lib/db.server.ts';
 import { checkPresence, execInContainer } from '../lib/exec.server.ts';
+import { writeFileScript } from '../lib/container-files.server.ts';
 import { spawnCapture } from '../lib/spawn.server.ts';
 import type { ContainerTarget, Injection } from '../lib/injections.server.ts';
 
@@ -33,6 +34,9 @@ export async function readGhToken(
 		const manual = manualGithubToken();
 		if (manual) return { token: manual, source: 'Settings — manual token' };
 		if (GITHUB_TOKEN) return { token: GITHUB_TOKEN, source: 'CODEBAY_GITHUB_TOKEN env var' };
+	} else if (!(await trustedGhHosts()).includes(host.toLowerCase())) {
+		// `gh` hands GH_ENTERPRISE_TOKEN to any hostname it's asked about, and this one may come from a pasted URL.
+		return null;
 	}
 	const token = await spawnCapture(['gh', 'auth', 'token', '--hostname', host]);
 	return token ? { token, source: `GitHub CLI — ${host}` } : null;
@@ -77,6 +81,14 @@ async function readGhHosts(): Promise<string[]> {
 	if (!raw) return [];
 	// These keys get interpolated into a shell script, so only hostname-shaped ones may pass.
 	return parseGhHosts(raw).filter((h) => /^[A-Za-z0-9.-]+$/.test(h));
+}
+
+/** Hosts the operator chose to hold a token for, as opposed to whatever host a pasted URL names. */
+async function trustedGhHosts(): Promise<string[]> {
+	const envHost = process.env.GH_HOST?.trim();
+	return [GH_HOST, ...(envHost ? [envHost] : []), ...(await readGhHosts())].map((h) =>
+		h.toLowerCase()
+	);
 }
 
 /** A line parse suffices instead of a YAML dependency, since the token isn't in this file. */
@@ -131,9 +143,7 @@ async function injectGhCredentials(
 		)
 		.join('');
 	const script =
-		'set -e; d=~/.config/gh; mkdir -p "$d"; ' +
-		'printf \'%s\' "$CODEBAY_STDIN" > "$d/hosts.yml"; chmod 600 "$d/hosts.yml"; ' +
-		setupGit;
+		writeFileScript({ dir: '$HOME/.config/gh', name: 'hosts.yml', mode: '600' }) + '; ' + setupGit;
 	const res = await execInContainer(target, { script, stdin: body, args: ['gh-inject'] });
 	return res.ok ? { ok: true } : { ok: false, error: res.error };
 }

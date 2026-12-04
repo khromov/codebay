@@ -29,7 +29,7 @@ export function ensureMochiKey(): void {
 			}
 		}
 		const key = randomBytes(32).toString('base64url');
-		mkdirSync(DATA_DIR, { recursive: true });
+		mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 		writeFileSync(keyPath, key + '\n', { mode: 0o600 });
 		process.env.MOCHI_KEY = key;
 	} catch (err) {
@@ -155,7 +155,7 @@ export function binShim(binDir: string, name: string): string | null {
  * workspace cwd would run the repo's `preload` on the host; not tmpdir, since that's world-writable.
  */
 export function devcontainerCwd(): string {
-	mkdirSync(DATA_DIR, { recursive: true });
+	mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 	return DATA_DIR;
 }
 

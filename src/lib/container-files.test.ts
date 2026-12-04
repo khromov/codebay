@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -120,6 +120,34 @@ describe('writeFileScript / readFileScript', () => {
 				env: { ...process.env, CODEBAY_STDIN: 'hi' }
 			});
 			expect(readFileSync(join(dir, 'nested/deep/f.txt'), 'utf8')).toBe('hi');
+		});
+	});
+
+	// Windows has no mode bits, so there is no window to observe.
+	test.skipIf(process.platform === 'win32')(
+		'a secret file is never group/world-readable, not even before its chmod',
+		() => {
+			runInTmp((dir) => {
+				const seen = join(dir, 'mode-at-chmod');
+				// Shadows chmod to record the mode the file had when it was created.
+				const spy = `chmod() { ls -ln "$2" | cut -c1-10 > '${seen}'; command chmod "$@"; }; `;
+				const res = Bun.spawnSync(
+					['bash', '-c', spy + writeFileScript({ dir, name: 'secret', mode: '600' })],
+					{ env: { ...process.env, CODEBAY_STDIN: 'tok' } }
+				);
+				expect(res.exitCode).toBe(0);
+				expect(readFileSync(seen, 'utf8').trim()).toBe('-rw-------');
+				expect(statSync(join(dir, 'secret')).mode & 0o777).toBe(0o600);
+			});
+		}
+	);
+
+	test.skipIf(process.platform === 'win32')('a non-secret file still lands at 644', () => {
+		runInTmp((dir) => {
+			Bun.spawnSync(['bash', '-c', writeFileScript({ dir, name: 'settings.json' })], {
+				env: { ...process.env, CODEBAY_STDIN: '{}' }
+			});
+			expect(statSync(join(dir, 'settings.json')).mode & 0o777).toBe(0o644);
 		});
 	});
 

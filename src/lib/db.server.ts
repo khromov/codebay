@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { migrate, getMigrations } from '@zihaolam/bun-sqlite-migrations';
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR, DB_PATH } from './config.server.ts';
 import type { AgentRunStatus, FolderHistoryEntry } from '../types.ts';
@@ -50,9 +50,22 @@ export interface PortForwardRow {
 // Pin the connection to globalThis so dev-mode hot reload doesn't reopen it.
 const globalForDb = globalThis as unknown as { __codebayDb?: Database };
 
+/** Best-effort, since a path that's absent or someone else's must not stop the manager booting. */
+function narrow(path: string, mode: number): void {
+	try {
+		chmodSync(path, mode);
+	} catch {
+		// Left as it was.
+	}
+}
+
 function open(): Database {
-	mkdirSync(DATA_DIR, { recursive: true });
+	// Owner-only even if it predates this (or a DooD bind mount made it): it holds every token and transcript.
+	mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+	narrow(DATA_DIR, 0o700);
 	const database = new Database(DB_PATH, { create: true });
+	// Before WAL mode, since SQLite gives the -wal/-shm it creates the main file's mode.
+	for (const file of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`]) narrow(file, 0o600);
 	database.run('PRAGMA journal_mode = WAL;');
 	migrate(database, getMigrations(MIGRATIONS_DIR));
 	return database;
