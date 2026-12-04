@@ -860,8 +860,8 @@ function quote(value: string): string {
  * `postStartCommand` is a devcontainer-CLI lifecycle hook, not a container entrypoint, so a plain
  * `docker start` never re-runs it and the ttyd daemon it backgrounded is gone. IDE mode only
  * survives because the code-server feature ships an entrypoint of its own; ttyd has no equivalent.
- * Both launchers are guarded (ttyd by process name, code-server by its port), so re-running one
- * against a healthy container is a no-op.
+ * Both launchers are guarded by a probe of their own port, so re-running one against a healthy
+ * container is a no-op.
  */
 export async function relaunchSurface(row: InstanceRow): Promise<void> {
 	if (!row.container_id) return;
