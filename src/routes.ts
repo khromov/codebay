@@ -724,9 +724,6 @@ export const routes: Record<string, MochiRouteValue> = {
 		const id = url.searchParams.get('id');
 		const token = request.headers.get('X-Bridge-Token');
 		const state = url.searchParams.get('state');
-		console.log(
-			`[bridge] attention POST id=${id ?? '(none)'} state=${state ?? '(none)'} hasToken=${!!token}`
-		);
 		if (!id || !token) {
 			console.warn('[bridge] rejected: missing id or token');
 			return apiError(400, 'id and token are required');
@@ -734,8 +731,9 @@ export const routes: Record<string, MochiRouteValue> = {
 		const row = getInstance(id);
 		// One uniform 403, constant-time — otherwise an attacker could enumerate instance ids.
 		if (!row || !row.bridge_token || !timingSafeEqualStr(token, row.bridge_token)) {
+			// The id is echoed only once it names a real instance; until then it's raw caller input.
 			console.warn(
-				`[bridge] rejected id=${id}: ${!row ? 'no such instance' : !row.bridge_token ? 'instance has no bridge_token' : 'token mismatch'}`
+				`[bridge] rejected${row ? ` id=${id}` : ''}: ${!row ? 'no such instance' : !row.bridge_token ? 'instance has no bridge_token' : 'token mismatch'}`
 			);
 			return apiError(403, 'Forbidden');
 		}
