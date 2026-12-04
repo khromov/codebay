@@ -16,6 +16,18 @@ import { execInContainer } from './exec.server.ts';
 /** Delta pulls are cheap, so a lazier cadence than the 5s health probe is plenty. */
 const CAPTURE_MS = 10_000;
 
+/** Per-fetch byte budget, so a container-written giant file reaches the host in exec-sized pieces. */
+export const FETCH_CHUNK_BYTES = 2 * 1024 * 1024;
+
+/** Fetches per periodic pass, so a giant (or sparse) file drains over several ticks. */
+export const PASS_MAX_FETCHES = 64;
+
+/** A final drain is the last look at a container's history, so it runs past `PASS_MAX_FETCHES` until this. */
+const DRAIN_MAX_MS = 60_000;
+
+/** Only frees a pass a container has wedged; generous, since the manifest forks per file. */
+const CAPTURE_EXEC_TIMEOUT_MS = 120_000;
+
 const MANIFEST_MARKER = '__CODEBAY_MANIFEST__';
 export const FETCH_MARKER = '__CODEBAY_FETCH__';
 const FILE_MARKER = '__CODEBAY_FILE__';
@@ -34,6 +46,8 @@ interface FetchJob {
 	hostFileName: string;
 	/** 1-indexed byte to `tail -c +N` from; 1 re-pulls the whole file. */
 	startByte: number;
+	/** Bytes to pull from `startByte`, capped at the manifest size so a growing file can't stretch a fetch. */
+	length: number;
 }
 
 /**
@@ -55,11 +69,15 @@ export function manifestScript(): string {
 
 /**
  * One framed base64 block of `pathExpr` from `offsetExpr` to EOF (or `maxBytes`) — the shape
- * `parseFetchBlocks` reads. Both exprs are spliced into a shell script, so callers pass shell
+ * `parseFetchBlocks` reads. The exprs are spliced into a shell script, so callers pass shell
  * exprs, not values.
  */
-export function tailBlockScript(pathExpr: string, offsetExpr: string, maxBytes?: number): string {
-	const cap = maxBytes ? ` | head -c ${maxBytes}` : '';
+export function tailBlockScript(
+	pathExpr: string,
+	offsetExpr: string,
+	maxBytes?: number | string
+): string {
+	const cap = maxBytes !== undefined ? ` | head -c "${maxBytes}"` : '';
 	return (
 		`printf '${FILE_MARKER}\\t%s\\n' "${pathExpr}"; ` +
 		`tail -c "+${offsetExpr}" "${pathExpr}" 2>/dev/null${cap} | base64; ` +
@@ -67,12 +85,12 @@ export function tailBlockScript(pathExpr: string, offsetExpr: string, maxBytes?:
 	);
 }
 
-/** Emits, per requested file, a framed block of base64 bytes from `startByte` to EOF. */
+/** Emits, per requested file, a framed block of `length` base64'd bytes from `startByte`. */
 function fetchScript(): string {
 	return (
 		`printf '%s\\n' '${FETCH_MARKER}'; ` +
-		`while [ "$#" -ge 2 ]; do p="$1"; o="$2"; shift 2; ` +
-		`${tailBlockScript('$p', '$o')}; done`
+		`while [ "$#" -ge 3 ]; do p="$1"; o="$2"; n="$3"; shift 3; ` +
+		`${tailBlockScript('$p', '$o', '$n')}; done`
 	);
 }
 
@@ -89,7 +107,8 @@ export function parseManifest(stdout: string): ManifestEntry[] {
 		if (tab === -1) continue;
 		const path = line.slice(0, tab);
 		const size = Number(line.slice(tab + 1).trim());
-		if (!path || !Number.isFinite(size) || !path.startsWith(`${cfg}/`)) continue;
+		// The container's login profile can shadow `wc`, and `head -c -N` means "all but N bytes".
+		if (!path || !Number.isSafeInteger(size) || size < 0 || !path.startsWith(`${cfg}/`)) continue;
 		const relPath = path.slice(cfg.length + 1);
 		// `find` can't emit `..` today, but this gets joined onto a host dir, so don't rely on that.
 		if (relPath.split('/').includes('..')) continue;
@@ -115,14 +134,19 @@ export function hostFileNameFor(instanceId: string, containerPath: string): stri
 export function planFetch(
 	instanceId: string,
 	manifest: ManifestEntry[],
-	hostSize: (relPath: string) => number
+	hostSize: (relPath: string) => number,
+	budget = FETCH_CHUNK_BYTES
 ): FetchJob[] {
 	const jobs: FetchJob[] = [];
 	for (const { path, relPath, size } of manifest) {
+		if (budget <= 0) break;
 		const hostFileName = hostFileNameFor(instanceId, path);
 		const existing = hostSize(relPath);
 		if (size === existing) continue;
-		jobs.push({ path, relPath, hostFileName, startByte: size < existing ? 1 : existing + 1 });
+		const startByte = size < existing ? 1 : existing + 1;
+		const length = Math.min(size - startByte + 1, budget);
+		budget -= length;
+		jobs.push({ path, relPath, hostFileName, startByte, length });
 	}
 	return jobs;
 }
@@ -201,48 +225,71 @@ interface CaptureDeps {
  * One extraction pass: manifest → plan deltas → fetch → append/roll over host mirrors → index.
  * Resolves false when the container could not be read, which is how `tick` detects a dead chain.
  */
-export async function runCapturePass(row: InstanceRow, deps: CaptureDeps = {}): Promise<boolean> {
+export async function runCapturePass(
+	row: InstanceRow,
+	deps: CaptureDeps = {},
+	limits: { fetches: number; ms: number } = { fetches: PASS_MAX_FETCHES, ms: Infinity }
+): Promise<boolean> {
 	if (!row.container_id) return false;
 	const exec = deps.exec ?? execInContainer;
 	const logsDir = deps.logsDir ?? LOGS_DIR;
 	const mirrorDir = deps.mirrorDir ?? claudeMirrorDir(row.id);
 	const target = { containerId: row.container_id, remoteUser: row.remote_user };
 
-	const manifestRes = await exec(target, { script: manifestScript(), capture: true });
+	const manifestRes = await exec(target, {
+		script: manifestScript(),
+		capture: true,
+		timeoutMs: CAPTURE_EXEC_TIMEOUT_MS
+	});
 	if (!manifestRes.ok) return false;
 	const manifest = parseManifest(manifestRes.stdout);
 
 	mkdirSync(logsDir, { recursive: true });
-	const jobs = planFetch(row.id, manifest, (rel) => sizeOnDisk(join(mirrorDir, rel)));
-
-	if (jobs.length) {
+	const deadline = Date.now() + limits.ms;
+	// Re-planned against the mirror after every fetch, so a backlog bigger than one budget drains in order.
+	for (let fetches = 0; fetches < limits.fetches && Date.now() < deadline; fetches++) {
+		const jobs = planFetch(row.id, manifest, (rel) => sizeOnDisk(join(mirrorDir, rel)));
+		if (!jobs.length) break;
 		const args = ['fetch'];
-		for (const j of jobs) args.push(j.path, String(j.startByte));
-		const fetchRes = await exec(target, { script: fetchScript(), args, capture: true });
-		if (fetchRes.ok) {
-			const byPath = new Map(jobs.map((j) => [j.path, j]));
-			for (const block of parseFetchBlocks(fetchRes.stdout)) {
-				const job = byPath.get(block.path);
-				if (!job) continue;
-				const bytes = Buffer.from(block.base64, 'base64');
-				const archive = join(logsDir, job.hostFileName);
-				const mirror = join(mirrorDir, job.relPath);
-				mkdirSync(dirname(mirror), { recursive: true });
-				// The archive keeps every generation; the mirror only ever holds what the container
-				// holds, since it gets mounted back in and a stale byte would resurface as history.
-				// Any whole-file pull rolls, since a pre-mirror instance's archive would otherwise double.
-				if (job.startByte === 1) {
-					rollOver(archive);
-					writeFileSync(mirror, bytes);
-				} else {
-					appendFileSync(mirror, bytes);
-				}
-				appendFileSync(archive, bytes);
+		for (const j of jobs) args.push(j.path, String(j.startByte), String(j.length));
+		const fetchRes = await exec(target, {
+			script: fetchScript(),
+			args,
+			capture: true,
+			timeoutMs: CAPTURE_EXEC_TIMEOUT_MS
+		});
+		if (!fetchRes.ok) break;
+		let pulled = 0;
+		const byPath = new Map(jobs.map((j) => [j.path, j]));
+		for (const block of parseFetchBlocks(fetchRes.stdout)) {
+			const job = byPath.get(block.path);
+			if (!job) continue;
+			const bytes = Buffer.from(block.base64, 'base64');
+			pulled += bytes.length;
+			const archive = join(logsDir, job.hostFileName);
+			const mirror = join(mirrorDir, job.relPath);
+			mkdirSync(dirname(mirror), { recursive: true });
+			// The archive keeps every generation; the mirror only ever holds what the container
+			// holds, since it gets mounted back in and a stale byte would resurface as history.
+			// Any whole-file pull rolls, since a pre-mirror instance's archive would otherwise double.
+			if (job.startByte === 1) {
+				rollOver(archive);
+				writeFileSync(mirror, bytes);
+			} else {
+				appendFileSync(mirror, bytes);
 			}
+			appendFileSync(archive, bytes);
 		}
+		// A file that shrank since the manifest would otherwise be re-planned at the same offset every time.
+		if (!pulled) break;
 	}
 	updateIndex(logsDir, row);
 	return true;
+}
+
+/** The pass a stop, delete or rebuild runs before the container (and its unmirrored history) goes. */
+export function drainCapture(row: InstanceRow, deps: CaptureDeps = {}): Promise<boolean> {
+	return runCapturePass(row, deps, { fetches: Infinity, ms: DRAIN_MAX_MS });
 }
 
 interface Capture {

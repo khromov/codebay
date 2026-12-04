@@ -6,18 +6,31 @@ export interface ExecTarget {
 	remoteUser?: string | null;
 }
 
-function collector(): { stream: Writable; text: () => string } {
+/**
+ * Ceiling on what one exec may buffer on the host, shared by stdout and stderr: the container
+ * controls its output (its login profile runs before every script), so nothing else bounds it.
+ */
+export const EXEC_OUTPUT_MAX_BYTES = 8 * 1024 * 1024;
+
+function collector(
+	budget: { left: number },
+	overflow: () => void
+): { stream: Writable; text: () => string } {
 	const chunks: Buffer[] = [];
 	return {
 		stream: new Writable({
-			write(chunk, _enc, cb) {
-				chunks.push(Buffer.from(chunk));
+			write(chunk: Buffer, _enc, cb) {
+				budget.left -= chunk.length;
+				if (budget.left < 0) overflow();
+				else chunks.push(Buffer.from(chunk));
 				cb();
 			}
 		}),
 		text: () => Buffer.concat(chunks).toString('utf8')
 	};
 }
+
+const discard = (): Writable => new Writable({ write: (_chunk, _enc, cb) => cb() });
 
 const STDIN_ENV = '__CODEBAY_EXEC_STDIN';
 const STDIN_VAR = 'CODEBAY_STDIN';
@@ -113,9 +126,17 @@ export async function execInContainer(
 		});
 		const stream = await exec.start({});
 
-		const out = collector();
-		const err = collector();
-		exec.modem.demuxStream(stream, out.stream, err.stream);
+		const budget = { left: EXEC_OUTPUT_MAX_BYTES };
+		const overflow = () =>
+			stream.destroy(
+				new Error(
+					`output exceeded the ${EXEC_OUTPUT_MAX_BYTES}-byte limit a container exec can buffer`
+				)
+			);
+		const out = collector(budget, overflow);
+		const err = collector(budget, overflow);
+		// Uncaptured stdout is never returned, so a chatty install script needn't count against the ceiling.
+		exec.modem.demuxStream(stream, opts.capture ? out.stream : discard(), err.stream);
 		if (!(await streamEnded(stream, opts.timeoutMs))) {
 			// Otherwise the exec socket and its demux collectors live on for as long as the command does.
 			stream.destroy();

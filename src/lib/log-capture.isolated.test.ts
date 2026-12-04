@@ -1,10 +1,21 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { InstanceRow } from './db.server.ts';
-import { execInContainer } from './exec.server.ts';
+import { EXEC_OUTPUT_MAX_BYTES, execInContainer } from './exec.server.ts';
 import {
+	FETCH_CHUNK_BYTES,
+	PASS_MAX_FETCHES,
+	drainCapture,
 	hostFileNameFor,
 	parseFetchBlocks,
 	parseManifest,
@@ -54,6 +65,18 @@ describe('parseManifest', () => {
 		expect(parseManifest(stdout).map((e) => e.relPath)).toEqual(['projects/enc/s1.jsonl']);
 	});
 
+	test('drops a size that is negative or not a whole number, since it becomes a `head -c` count', () => {
+		const stdout = [
+			'__CODEBAY_MANIFEST__',
+			'/h/.claude',
+			'/h/.claude/projects/enc/neg.jsonl\t-1',
+			'/h/.claude/projects/enc/frac.jsonl\t1.5',
+			'/h/.claude/projects/enc/huge.jsonl\t1e400',
+			'/h/.claude/projects/enc/ok.jsonl\t0'
+		].join('\n');
+		expect(parseManifest(stdout).map((e) => e.relPath)).toEqual(['projects/enc/ok.jsonl']);
+	});
+
 	test('returns nothing when the marker is absent', () => {
 		expect(parseManifest('some unrelated output')).toEqual([]);
 	});
@@ -82,7 +105,8 @@ describe('planFetch', () => {
 				path: '/c/.claude/history.jsonl',
 				relPath: 'history.jsonl',
 				hostFileName: 'history-id.jsonl',
-				startByte: 21
+				startByte: 21,
+				length: 30
 			}
 		]);
 	});
@@ -93,8 +117,23 @@ describe('planFetch', () => {
 			path: '/c/.claude/projects/e/s.jsonl',
 			relPath: 'projects/e/s.jsonl',
 			hostFileName: 'transcript-id-s.jsonl',
-			startByte: 1
+			startByte: 1,
+			length: 200
 		});
+	});
+
+	test('spends one fetch budget across files and leaves the rest for the next fetch', () => {
+		const jobs = planFetch('id', manifest, () => 0, 120);
+		expect(jobs.map((j) => [j.relPath, j.startByte, j.length])).toEqual([
+			['history.jsonl', 1, 50],
+			['projects/e/s.jsonl', 1, 70]
+		]);
+		expect(planFetch('id', manifest, () => 0, 50).map((j) => j.relPath)).toEqual(['history.jsonl']);
+	});
+
+	test('caps a fresh pull at the default fetch budget', () => {
+		const huge = [{ path: '/c/.claude/history.jsonl', relPath: 'history.jsonl', size: 2 ** 40 }];
+		expect(planFetch('id', huge, () => 0)[0]?.length).toBe(FETCH_CHUNK_BYTES);
 	});
 });
 
@@ -148,14 +187,15 @@ function fakeExec(files: Map<string, Buffer>): typeof execInContainer {
 			for (const [path, buf] of files) lines.push(`${path}\t${buf.length}`);
 			return { ok: true, stdout: lines.join('\n') };
 		}
-		// Fetch: opts.args = ['fetch', path1, start1, path2, start2, ...]
+		// Fetch: opts.args = ['fetch', path1, start1, length1, path2, start2, length2, ...]
 		const args = opts.args ?? [];
 		const out = ['__CODEBAY_FETCH__'];
-		for (let i = 1; i + 1 < args.length; i += 2) {
+		for (let i = 1; i + 2 < args.length; i += 3) {
 			const path = args[i]!;
 			const start = Number(args[i + 1]);
 			const buf = files.get(path) ?? Buffer.alloc(0);
-			const slice = buf.subarray(start - 1); // tail -c +N is 1-indexed
+			// tail -c +N is 1-indexed; head -c caps the length.
+			const slice = buf.subarray(start - 1, start - 1 + Number(args[i + 2]));
 			out.push(`__CODEBAY_FILE__\t${path}`, slice.toString('base64'), '__CODEBAY_END__');
 		}
 		// Mirror the real helper trimming trailing whitespace off captured stdout.
@@ -282,6 +322,130 @@ describe('runCapturePass', () => {
 			false
 		);
 		expect(called).toBe(false);
+	});
+
+	test('drains a file bigger than one fetch in bounded, timed-out execs', async () => {
+		dirs();
+		// The real manifest + fetch scripts, run in a local bash against a temp config dir.
+		const cfg = mkdtempSync(join(tmpdir(), 'codebay-cfg-'));
+		const big = Buffer.alloc(FETCH_CHUNK_BYTES * 5 + 123, 0x62);
+		mkdirSync(join(cfg, 'projects', 'enc'), { recursive: true });
+		writeFileSync(join(cfg, 'projects', 'enc', 's1.jsonl'), big);
+		const calls: { bytes: number; timeoutMs?: number }[] = [];
+		const exec = (async (_target, opts) => {
+			const res = Bun.spawnSync(['bash', '-c', opts.script, ...(opts.args ?? [])], {
+				env: { ...process.env, CLAUDE_CONFIG_DIR: cfg }
+			});
+			const stdout = res.stdout.toString().trim();
+			calls.push({ bytes: stdout.length, timeoutMs: opts.timeoutMs });
+			return { ok: res.exitCode === 0, stdout };
+		}) as typeof execInContainer;
+		try {
+			await runCapturePass(row(), { exec, logsDir, mirrorDir });
+		} finally {
+			rmSync(cfg, { recursive: true, force: true });
+		}
+		// Manifest, six fetches to drain it, nothing past that.
+		expect(calls).toHaveLength(7);
+		for (const call of calls) {
+			// One budget's worth of base64 (4/3, plus line wrapping), and well under the exec ceiling.
+			expect(call.bytes).toBeLessThan(FETCH_CHUNK_BYTES * 1.4);
+			expect(call.bytes).toBeLessThan(EXEC_OUTPUT_MAX_BYTES);
+			expect(call.timeoutMs).toBeGreaterThan(0);
+		}
+		expect(readFileSync(join(mirrorDir, 'projects', 'enc', 's1.jsonl')).equals(big)).toBe(true);
+		expect(readFileSync(join(logsDir, 'transcript-inst1-s1.jsonl')).equals(big)).toBe(true);
+	});
+
+	test('re-pulls a shrunk file bigger than one fetch: one roll-over, then appends', async () => {
+		dirs();
+		const old = Buffer.alloc(FETCH_CHUNK_BYTES * 2, 0x61);
+		const fresh = Buffer.alloc(FETCH_CHUNK_BYTES + 1000, 0x62);
+		const files = new Map<string, Buffer>([[SESS, old]]);
+		const deps = { exec: fakeExec(files), logsDir, mirrorDir };
+		await runCapturePass(row(), deps);
+		files.set(SESS, fresh);
+		await runCapturePass(row(), deps);
+		expect(readFileSync(join(mirrorDir, 'projects', 'enc', 's1.jsonl')).equals(fresh)).toBe(true);
+		expect(readFileSync(join(logsDir, 'transcript-inst1-s1.jsonl')).equals(fresh)).toBe(true);
+		expect(readFileSync(join(logsDir, 'transcript-inst1-s1.1.jsonl')).equals(old)).toBe(true);
+		expect(existsSync(join(logsDir, 'transcript-inst1-s1.2.jsonl'))).toBe(false);
+	});
+
+	test('stops at the manifest size, so a file growing mid-pass is picked up next time', async () => {
+		dirs();
+		const files = new Map<string, Buffer>([[SESS, Buffer.from('one\n')]]);
+		const inner = fakeExec(files);
+		const exec = (async (target, opts) => {
+			const res = await inner(target, opts);
+			if (opts.script.includes('__CODEBAY_MANIFEST__')) files.set(SESS, Buffer.from('one\ntwo\n'));
+			return res;
+		}) as typeof execInContainer;
+		await runCapturePass(row(), { exec, logsDir, mirrorDir });
+		expect(readFileSync(join(mirrorDir, 'projects', 'enc', 's1.jsonl'), 'utf8')).toBe('one\n');
+		await runCapturePass(row(), { exec, logsDir, mirrorDir });
+		expect(readFileSync(join(mirrorDir, 'projects', 'enc', 's1.jsonl'), 'utf8')).toBe('one\ntwo\n');
+	});
+
+	/** A container that claims a `claimed`-byte file but hands over only `perFetch` bytes per fetch. */
+	function stingyExec(
+		perFetch: number,
+		claimed = 2 ** 40
+	): { exec: typeof execInContainer; fetches: () => number } {
+		let fetches = 0;
+		const exec = (async (_target, opts) => {
+			if (opts.script.includes('__CODEBAY_MANIFEST__')) {
+				return {
+					ok: true,
+					stdout: ['__CODEBAY_MANIFEST__', CFG, `${SESS}\t${claimed}`].join('\n')
+				};
+			}
+			fetches++;
+			const b64 = Buffer.alloc(perFetch, 0x63).toString('base64');
+			return {
+				ok: true,
+				stdout: ['__CODEBAY_FETCH__', `__CODEBAY_FILE__\t${SESS}`, b64, '__CODEBAY_END__'].join(
+					'\n'
+				)
+			};
+		}) as typeof execInContainer;
+		return { exec, fetches: () => fetches };
+	}
+
+	test('ends a pass after a bounded number of fetches, however much is left', async () => {
+		dirs();
+		const container = stingyExec(1);
+		expect(await runCapturePass(row(), { exec: container.exec, logsDir, mirrorDir })).toBe(true);
+		expect(container.fetches()).toBe(PASS_MAX_FETCHES);
+	});
+
+	test('a final drain runs past the periodic fetch limit until it has everything', async () => {
+		dirs();
+		const claimed = PASS_MAX_FETCHES + 10;
+		const container = stingyExec(1, claimed);
+		await drainCapture(row(), { exec: container.exec, logsDir, mirrorDir });
+		expect(container.fetches()).toBe(claimed);
+		expect(readFileSync(join(mirrorDir, 'projects', 'enc', 's1.jsonl'))).toHaveLength(claimed);
+	});
+
+	test('a pass with a time limit stops there, however much is left', async () => {
+		dirs();
+		const container = stingyExec(1);
+		const started = Date.now();
+		await runCapturePass(
+			row(),
+			{ exec: container.exec, logsDir, mirrorDir },
+			{ fetches: Infinity, ms: 50 }
+		);
+		expect(Date.now() - started).toBeLessThan(2000);
+		expect(container.fetches()).toBeGreaterThan(0);
+	});
+
+	test('ends a pass when a fetch makes no progress, e.g. the file shrank since the manifest', async () => {
+		dirs();
+		const container = stingyExec(0);
+		await runCapturePass(row(), { exec: container.exec, logsDir, mirrorDir });
+		expect(container.fetches()).toBe(1);
 	});
 
 	test('reports a failed pass so the capture chain can self-terminate', async () => {

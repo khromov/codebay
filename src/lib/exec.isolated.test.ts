@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { Readable } from 'node:stream';
 import {
+	EXEC_OUTPUT_MAX_BYTES,
 	EXEC_STDIN_MAX_BYTES,
 	afterMarker,
 	execInContainer,
@@ -48,6 +50,64 @@ describe('execInContainer', () => {
 		);
 		expect(res.ok).toBe(false);
 		expect(res.error).toContain('exceeds');
+	});
+
+	/** A container whose command writes `total` bytes to one stream, produced only as fast as it is read. */
+	function chattyContainer(
+		total: number,
+		to: 'stdout' | 'stderr' = 'stdout'
+	): { produced: () => number } {
+		let produced = 0;
+		const chunk = Buffer.alloc(64 * 1024, 0x61);
+		g.__codebayDocker = Promise.resolve({
+			getContainer: () => ({
+				exec: async () => ({
+					start: async () =>
+						new Readable({
+							read() {
+								if (produced >= total) return void this.push(null);
+								produced += chunk.length;
+								this.push(chunk);
+							}
+						}),
+					modem: {
+						demuxStream: (s: Readable, out: NodeJS.WritableStream, err: NodeJS.WritableStream) =>
+							s.on('data', (c: Buffer) => (to === 'stdout' ? out : err).write(c))
+					},
+					inspect: async () => ({ ExitCode: 0 })
+				})
+			})
+		});
+		return { produced: () => produced };
+	}
+
+	test('stops reading and fails once captured output passes the ceiling', async () => {
+		const container = chattyContainer(EXEC_OUTPUT_MAX_BYTES * 8);
+		const res = await execInContainer({ containerId: 'c' }, { script: 'x', capture: true });
+		expect(res.ok).toBe(false);
+		expect(res.error).toContain(`${EXEC_OUTPUT_MAX_BYTES}-byte limit`);
+		expect(container.produced()).toBeLessThan(EXEC_OUTPUT_MAX_BYTES * 2);
+	});
+
+	test('counts stderr against the ceiling even when stdout is not captured', async () => {
+		const container = chattyContainer(EXEC_OUTPUT_MAX_BYTES * 8, 'stderr');
+		const res = await execInContainer({ containerId: 'c' }, { script: 'x' });
+		expect(res.ok).toBe(false);
+		expect(res.error).toContain(`${EXEC_OUTPUT_MAX_BYTES}-byte limit`);
+		expect(container.produced()).toBeLessThan(EXEC_OUTPUT_MAX_BYTES * 2);
+	});
+
+	test('discards uncaptured stdout instead of buffering it, so a chatty script still succeeds', async () => {
+		chattyContainer(EXEC_OUTPUT_MAX_BYTES * 2);
+		const res = await execInContainer({ containerId: 'c' }, { script: 'x' });
+		expect(res).toEqual({ ok: true, stdout: '' });
+	});
+
+	test('returns captured output under the ceiling intact', async () => {
+		chattyContainer(1024 * 1024);
+		const res = await execInContainer({ containerId: 'c' }, { script: 'x', capture: true });
+		expect(res.ok).toBe(true);
+		expect(res.stdout.length).toBe(1024 * 1024);
 	});
 });
 
