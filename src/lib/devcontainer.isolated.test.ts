@@ -932,7 +932,7 @@ describe('writeOverrideConfig terminal mode', () => {
 		expect(meta.id).toBe('codebay-ttyd');
 		const install = readFileSync(join(dir, '.devcontainer', 'codebay-ttyd', 'install.sh'), 'utf8');
 		expect(install.startsWith('#!/bin/sh\n')).toBe(true);
-		expect(install).toContain('command -v ttyd');
+		expect(install).toContain('ttyd --version');
 		expect(install.trimEnd().endsWith('exit 0')).toBe(true);
 	});
 
