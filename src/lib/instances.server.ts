@@ -75,7 +75,7 @@ import {
 	surfaceAccessible,
 	syncHealthMonitors
 } from './health.server.ts';
-import { runCapturePass, stopLogCapture, syncLogCapture } from './log-capture.server.ts';
+import { drainCapture, stopLogCapture, syncLogCapture } from './log-capture.server.ts';
 import { currentRunSummaries, runSummary, setRunChangeHook, stopRun } from './agent-runs.server.ts';
 import { isHostPortBindable, pickBindablePort } from './ports.server.ts';
 import { pickAvatar, pickUniqueAvatar } from '../avatars/pick.server.ts';
@@ -499,7 +499,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		// ~/.claude, so drain it first; a first boot has no container_id and skips straight past.
 		if (row.container_id) {
 			stopLogCapture(row.id);
-			await runCapturePass(row).catch(() => undefined);
+			await drainCapture(row).catch(() => undefined);
 		}
 		await rescueHijackedPort(row);
 		const forwards = listForwards(row.id).map((f) => ({
@@ -918,7 +918,7 @@ export async function stopInstance(id: string): Promise<InstanceRow> {
 	await cancelActiveRun(id, 'the sandbox was stopped');
 	// A later delete can't exec into a stopped container, so this is the last chance to mirror.
 	stopLogCapture(id);
-	if (row.container_id) await runCapturePass(row).catch(() => undefined);
+	if (row.container_id) await drainCapture(row).catch(() => undefined);
 	const ok = row.container_id ? await stopContainer(row.container_id) : true;
 	updateInstance(id, {
 		status: ok ? 'stopped' : 'error',
@@ -939,7 +939,7 @@ export async function deleteInstance(id: string): Promise<void> {
 	// archive is deliberately left on disk; the per-instance mirror goes with the instance below.
 	stopLogCapture(id);
 	if (row.container_id) {
-		await runCapturePass(row).catch(() => undefined);
+		await drainCapture(row).catch(() => undefined);
 		await removeContainer(row.container_id);
 	}
 	// By workspace path rather than off the container, so a boot that failed before recording one is covered.

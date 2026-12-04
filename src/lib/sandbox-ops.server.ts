@@ -12,6 +12,9 @@ import { HOME_PRELUDE, shellSingleQuote as quote } from './container-files.serve
 /** Enough for a big diff or a test run's output, small enough not to blow a caller's context. */
 export const OUTPUT_CAP = 200_000;
 
+/** Read at the source: a UTF-16 unit never takes more than 3 UTF-8 bytes, so a cut here still trips `cap()`. */
+const SOURCE_CAP_BYTES = OUTPUT_CAP * 4;
+
 /** What `write_file` can carry in one call: the content rides base64'd through the exec env carrier. */
 export const WRITE_FILE_MAX_BYTES = EXEC_STDIN_MAX_BYTES_BASE64;
 
@@ -74,8 +77,8 @@ export async function execCommand(
 		`if command -v timeout >/dev/null 2>&1; then timeout -k 5 ${seconds} bash -c "$CODEBAY_STDIN" >"$o" 2>"$e"; ` +
 		`else bash -c "$CODEBAY_STDIN" >"$o" 2>"$e"; fi; c=$?; ` +
 		`printf '${CODE_MARKER}%s\\n' "$c"; ` +
-		`printf '${OUT_MARKER}\\n'; base64 < "$o"; printf '\\n${END_MARKER}\\n'; ` +
-		`printf '${ERR_MARKER}\\n'; base64 < "$e"; printf '\\n${END_MARKER}\\n'; ` +
+		`printf '${OUT_MARKER}\\n'; head -c ${SOURCE_CAP_BYTES} < "$o" | base64; printf '\\n${END_MARKER}\\n'; ` +
+		`printf '${ERR_MARKER}\\n'; head -c ${SOURCE_CAP_BYTES} < "$e" | base64; printf '\\n${END_MARKER}\\n'; ` +
 		`rm -f "$o" "$e"; true`;
 
 	const res = await execInContainer(execTargetFor(row), {
@@ -90,7 +93,7 @@ export async function execCommand(
 			stdout: '',
 			stderr: res.error ?? 'the command could not be run',
 			timedOut: false,
-			truncated: false
+			truncated: res.truncated ?? false
 		};
 	}
 
@@ -123,7 +126,7 @@ export async function readWorkspaceFile(row: InstanceRow, path: string): Promise
 	const script =
 		workspacePrelude(row) +
 		`if [ ! -f "$1" ]; then printf '${CODE_MARKER}1\\n'; exit 0; fi; ` +
-		`printf '${CODE_MARKER}0\\n'; printf '${OUT_MARKER}\\n'; base64 < "$1"; printf '\\n${END_MARKER}\\n'`;
+		`printf '${CODE_MARKER}0\\n'; printf '${OUT_MARKER}\\n'; head -c ${SOURCE_CAP_BYTES} < "$1" | base64; printf '\\n${END_MARKER}\\n'`;
 	const res = await execInContainer(execTargetFor(row), {
 		script,
 		args: ['read-file', path],
@@ -178,6 +181,9 @@ export async function gitDiff(
 		execCommand(row, 'git rev-parse --abbrev-ref HEAD')
 	]);
 	if (diff.exitCode !== 0) throw new Error((diff.stderr || 'git diff failed').trim());
+	// -1 is an exec that never reported (truncated, wedged), not git's own answer — e.g. no commits yet.
+	const lost = [status, branch].find((r) => r.exitCode === -1);
+	if (lost) throw new Error(lost.stderr.trim());
 	return {
 		diff: diff.stdout,
 		status: status.stdout,
@@ -208,8 +214,9 @@ export async function gitPush(
 
 	let committed = false;
 	if (opts.commitMessage) {
-		const dirty = await execCommand(row, 'git status --porcelain');
-		if (dirty.stdout.trim()) {
+		// `must`, since a status that failed would read as a clean tree and push without the commit.
+		const dirty = await must(row, 'git status --porcelain');
+		if (dirty.trim()) {
 			await must(row, `git add -A && git commit -m ${quote(opts.commitMessage)}`);
 			committed = true;
 		}
