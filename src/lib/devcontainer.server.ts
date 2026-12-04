@@ -8,7 +8,10 @@ import { INSTALL_SCRIPT as CLAUDE_INSTALL_SCRIPT } from '../container-injections
 import { EXTENSION_ID as CLAUDE_CODE_EXTENSION_ID } from '../container-injections/claude-code-ide-extension.ts';
 import { ENV_FILE_NAME as CUSTOM_ENV_FILE } from '../container-injections/claude-code-custom.ts';
 import { ENV_FILE_NAME as MODELS_ENV_FILE } from '../container-injections/claude-code-models.ts';
-import { ENV_FILE_NAME as HOST_ENV_FILE } from '../container-injections/host-env-vars.ts';
+import {
+	ENV_FILE_NAME as HOST_ENV_FILE,
+	hostEnvVarsConfig
+} from '../container-injections/host-env-vars.ts';
 import {
 	EFFORT_ENV_VAR,
 	ENV_FILE_NAME as EFFORT_ENV_FILE
@@ -1032,9 +1035,26 @@ export function devcontainerUpArgs(workspaceDir: string, opts: UpOptions = {}) {
 /** Defaults only — the spread lets an explicit user env win. BuildKit is standard on modern
  * daemons; forcing it here just keeps feature-layer caching on older ones. */
 export function devcontainerUpEnv(): Record<string, string | undefined> {
+	// The operator already chose to hand these to every container, so `${localEnv:…}` may read them.
+	const env = dockerEnv(hostEnvVarsConfig()?.resolved.map((v) => v.name));
 	// Escape hatch for daemons where forcing BuildKit breaks builds (old builders, classic compose).
-	if (getOption('advanced_no_buildkit') === '1') return dockerEnv();
-	return { DOCKER_BUILDKIT: '1', COMPOSE_DOCKER_CLI_BUILD: '1', ...dockerEnv() };
+	if (getOption('advanced_no_buildkit') === '1') return env;
+	return { DOCKER_BUILDKIT: '1', COMPOSE_DOCKER_CLI_BUILD: '1', ...env };
+}
+
+/** Set on the host but kept from the CLI, so the project's `${localEnv:NAME}` now resolves empty. */
+export async function withheldLocalEnv(configPath: string | null): Promise<string[]> {
+	if (!configPath) return [];
+	const raw = await readFile(configPath, 'utf8').catch(() => '');
+	const passed = new Set(Object.keys(devcontainerUpEnv()).map((n) => n.toUpperCase()));
+	const withheld = new Set<string>();
+	// The CLI treats `${env:…}` as an alias of `${localEnv:…}`.
+	for (const [, name] of raw.matchAll(/\$\{(?:localEnv|env):([^:}]+)/g)) {
+		if (name && process.env[name] !== undefined && !passed.has(name.toUpperCase())) {
+			withheld.add(name);
+		}
+	}
+	return [...withheld];
 }
 
 /** Streams all output to `onLog` and returns the parsed final result line. */

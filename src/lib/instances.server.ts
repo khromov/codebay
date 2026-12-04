@@ -55,6 +55,7 @@ import {
 	readDeclaredContainerPorts,
 	restoreCanonicalConfig,
 	TERMINAL_LAUNCHED_MARKER,
+	withheldLocalEnv,
 	writeOverrideConfig
 } from './devcontainer.server.ts';
 import { writeContainerFile } from './container-files.server.ts';
@@ -523,6 +524,13 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 			mirrorDir
 		);
 		updateInstance(row.id, { image_source: imageSource });
+		const withheld = await withheldLocalEnv(configPath);
+		if (withheld.length) {
+			appendLog(
+				row.id,
+				`⚠ Withheld from the devcontainer CLI, so \${localEnv:…} resolves empty for: ${withheld.join(', ')} (to forward one deliberately, use Settings → Host environment variables)\n`
+			);
+		}
 
 		const noCache = opts.noCache || getOption('disable_build_cache') === '1';
 		if (noCache) appendLog(row.id, `Building without cache (--build-no-cache)\n`);

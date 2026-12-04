@@ -8,11 +8,13 @@ import {
 	existsSync,
 	lstatSync,
 	statSync,
-	symlinkSync
+	symlinkSync,
+	chmodSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, sep } from 'node:path';
-import { PUBLISH_HOST } from './config.server.ts';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { PUBLISH_HOST, devcontainerCwd } from './config.server.ts';
 import { setOption } from './db.server.ts';
 import {
 	CLAUDE_RESTORE_MOUNT,
@@ -27,6 +29,7 @@ import {
 	readDeclaredContainerPorts,
 	restoreCanonicalConfig,
 	TERMINAL_LAUNCHED_MARKER,
+	withheldLocalEnv,
 	writeOverrideConfig
 } from './devcontainer.server.ts';
 
@@ -1211,6 +1214,147 @@ describe('devcontainerUp cwd', () => {
 		expect(safe.stderr.toString()).not.toContain('workspace preload ran');
 		expect(safe.exitCode).toBe(0);
 	});
+});
+
+describe('the environment devcontainerUp hands the CLI', () => {
+	const SECRETS = {
+		BASIC_AUTH_PASSWORD: 'test-basic-auth-value',
+		CODEBAY_GITHUB_TOKEN: 'test-github-token-value',
+		MOCHI_KEY: 'test-mochi-key-value',
+		SOME_OPERATOR_API_KEY: 'test-operator-value'
+	};
+	const KEEP = {
+		DOCKER_CONTEXT: 'test-context',
+		https_proxy: 'http://proxy.test:3128',
+		LC_ALL: 'C.UTF-8',
+		AWS_PROFILE: 'test-profile'
+	};
+	const PASSTHROUGH = 'CODEBAY_TEST_PASSTHROUGH';
+	const touched = [...Object.keys(SECRETS), ...Object.keys(KEEP), PASSTHROUGH];
+	let saved: Record<string, string | undefined>;
+	let dir: string;
+
+	beforeEach(() => {
+		saved = Object.fromEntries(touched.map((k) => [k, process.env[k]]));
+		Object.assign(process.env, SECRETS, KEEP);
+		dir = mkdtempSync(join(tmpdir(), 'codebay-cli-env-'));
+	});
+	afterEach(() => {
+		for (const [k, v] of Object.entries(saved)) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+		setOption('host_env_vars_enabled', '0');
+		setOption('host_env_var_names', '[]');
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	async function spawnedEnv(): Promise<Record<string, string | undefined>> {
+		let env: Record<string, string | undefined> | undefined;
+		const spawn = spyOn(Bun, 'spawn').mockImplementation(((
+			_cmd: string[],
+			opts: { env?: Record<string, string | undefined> }
+		) => {
+			env = opts.env;
+			return {
+				stdout: new Response('').body,
+				stderr: new Response('').body,
+				exited: Promise.resolve(1)
+			};
+		}) as unknown as typeof Bun.spawn);
+		try {
+			await expect(devcontainerUp(dir, () => {})).rejects.toThrow('did not return a result');
+		} finally {
+			spawn.mockRestore();
+		}
+		// Bun.spawn inherits the whole process env when `env` is omitted.
+		return env ?? { ...process.env };
+	}
+
+	// Windows env names are case-insensitive, so a runner's own `HTTPS_PROXY` keeps its casing.
+	const lookup = (env: Record<string, string | undefined>, name: string) =>
+		Object.entries(env).find(([k]) => k.toUpperCase() === name.toUpperCase())?.[1];
+
+	test('drops the manager secrets but keeps what the CLI and Docker need', async () => {
+		const env = await spawnedEnv();
+		for (const name of Object.keys(SECRETS)) expect(lookup(env, name)).toBeUndefined();
+		for (const [name, value] of Object.entries(KEEP)) expect(lookup(env, name)).toBe(value);
+		expect(lookup(env, 'PATH')).toBe(lookup(process.env, 'PATH'));
+		expect(env.HOME).toBe(process.env.HOME);
+	});
+
+	test('names the host vars a project config asks for but the CLI no longer gets', async () => {
+		const config = join(dir, 'devcontainer.json');
+		writeFileSync(
+			config,
+			JSON.stringify({
+				containerEnv: {
+					A: '${localEnv:SOME_OPERATOR_API_KEY}',
+					B: '${env:MOCHI_KEY:fallback}',
+					C: '${localEnv:HOME}',
+					D: '${localEnv:CODEBAY_TEST_NEVER_SET}'
+				}
+			})
+		);
+		expect((await withheldLocalEnv(config)).sort()).toEqual(['MOCHI_KEY', 'SOME_OPERATOR_API_KEY']);
+		expect(await withheldLocalEnv(null)).toEqual([]);
+	});
+
+	test('passes the host env vars the operator already forwards into every container', async () => {
+		process.env[PASSTHROUGH] = 'forwarded';
+		expect((await spawnedEnv())[PASSTHROUGH]).toBeUndefined();
+		setOption('host_env_vars_enabled', '1');
+		setOption('host_env_var_names', JSON.stringify([PASSTHROUGH]));
+		expect((await spawnedEnv())[PASSTHROUGH]).toBe('forwarded');
+	});
+
+	// The real CLI's `${localEnv:…}` substitution, so the test can't drift from what it resolves.
+	test.skipIf(process.platform === 'win32')(
+		'a project config cannot pull a manager secret into the container through ${localEnv}',
+		async () => {
+			const docker = join(dir, 'docker');
+			// read-configuration probes for an existing container; an empty `docker ps` means none.
+			writeFileSync(docker, '#!/bin/sh\nexit 0\n');
+			chmodSync(docker, 0o755);
+			const workspace = join(dir, 'ws');
+			mkdirSync(join(workspace, '.devcontainer'), { recursive: true });
+			writeFileSync(
+				join(workspace, '.devcontainer', 'devcontainer.json'),
+				JSON.stringify({
+					image: 'alpine:3',
+					containerEnv: {
+						LEAKED: '${localEnv:BASIC_AUTH_PASSWORD}',
+						HOST_HOME: '${localEnv:HOME}'
+					}
+				})
+			);
+
+			// Run under Bun directly, since the shim's `#!/usr/bin/env node` needs a Node on PATH.
+			const cliJs = join(
+				dirname(fileURLToPath(import.meta.resolve('@devcontainers/cli/package.json'))),
+				'devcontainer.js'
+			);
+			const cli = Bun.spawnSync(
+				[
+					process.execPath,
+					cliJs,
+					'read-configuration',
+					'--workspace-folder',
+					workspace,
+					'--docker-path',
+					docker
+				],
+				{ cwd: devcontainerCwd(), env: await spawnedEnv(), stdout: 'pipe', stderr: 'pipe' }
+			);
+			expect({ exitCode: cli.exitCode, stderr: cli.stderr.toString() }).toMatchObject({
+				exitCode: 0
+			});
+			const { configuration } = JSON.parse(cli.stdout.toString());
+			expect(configuration.containerEnv.LEAKED).toBe('');
+			expect(configuration.containerEnv.HOST_HOME).toBe(process.env.HOME);
+		},
+		30_000
+	);
 });
 
 describe('copyWorkspace', () => {

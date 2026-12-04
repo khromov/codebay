@@ -128,9 +128,105 @@ export function parseCopyIgnore(raw: string): Set<string> {
 /** When unset, the docker/devcontainer CLIs resolve the current Docker context themselves. */
 export const DOCKER_HOST = process.env.DOCKER_HOST?.trim() || '';
 
-/** Keeps spawned `docker`/`devcontainer` processes pointed at the same daemon we use. */
-export function dockerEnv(): Record<string, string | undefined> {
-	return DOCKER_HOST ? { ...process.env, DOCKER_HOST } : process.env;
+/** Upper-cased, so lowercase proxy vars and Windows' case-insensitive names match too. */
+const SPAWN_ENV_NAMES = new Set([
+	'PATH',
+	'PATHEXT',
+	'HOME',
+	'USER',
+	'LOGNAME',
+	'SHELL',
+	'TMPDIR',
+	'TMP',
+	'TEMP',
+	'LANG',
+	'LANGUAGE',
+	'TZ',
+	'SSH_AUTH_SOCK',
+	'HTTP_PROXY',
+	'HTTPS_PROXY',
+	'NO_PROXY',
+	'ALL_PROXY',
+	'DISPLAY',
+	'WAYLAND_DISPLAY',
+	'NODE_EXTRA_CA_CERTS',
+	'NODE_USE_SYSTEM_CA',
+	'NODE_OPTIONS',
+	'SSL_CERT_FILE',
+	'SSL_CERT_DIR',
+	'XDG_RUNTIME_DIR',
+	'XDG_CONFIG_HOME',
+	'XDG_DATA_HOME',
+	'XDG_CACHE_HOME',
+	'XDG_STATE_HOME',
+	// Credential helpers: secretservice reaches the keyring over D-Bus, `pass` reads its store via gpg.
+	'DBUS_SESSION_BUS_ADDRESS',
+	'GNUPGHOME',
+	'PASSWORD_STORE_DIR',
+	// Pointers, not keys: the ECR and GCR helpers pick their profile and config from these.
+	'AWS_PROFILE',
+	'AWS_REGION',
+	'AWS_DEFAULT_REGION',
+	'AWS_CONFIG_FILE',
+	'AWS_SHARED_CREDENTIALS_FILE',
+	'AWS_SDK_LOAD_CONFIG',
+	'CLOUDSDK_CONFIG',
+	// WSL interop, which Docker Desktop's `desktop.exe` credential store runs through.
+	'WSL_INTEROP',
+	'WSL_DISTRO_NAME',
+	'WSLENV',
+	// Named rather than a DOCKER_ prefix, which would admit DOCKER_CONTENT_TRUST_*_PASSPHRASE.
+	'DOCKER_HOST',
+	'DOCKER_CONTEXT',
+	'DOCKER_CONFIG',
+	'DOCKER_CERT_PATH',
+	'DOCKER_TLS',
+	'DOCKER_TLS_VERIFY',
+	'DOCKER_API_VERSION',
+	'DOCKER_DEFAULT_PLATFORM',
+	'DOCKER_BUILDKIT',
+	'DOCKER_CONTENT_TRUST',
+	'DOCKER_CONTENT_TRUST_SERVER',
+	'USERNAME',
+	'USERPROFILE',
+	'APPDATA',
+	'LOCALAPPDATA',
+	'PROGRAMDATA',
+	'PROGRAMFILES',
+	'PROGRAMFILES(X86)',
+	'PROGRAMW6432',
+	'COMMONPROGRAMFILES',
+	'SYSTEMROOT',
+	'SYSTEMDRIVE',
+	'WINDIR',
+	'COMSPEC',
+	'HOMEDRIVE',
+	'HOMEPATH',
+	'OS',
+	'PROCESSOR_ARCHITECTURE',
+	'NUMBER_OF_PROCESSORS'
+]);
+const SPAWN_ENV_PREFIXES = ['BUILDKIT_', 'BUILDX_', 'COMPOSE_', 'LC_'];
+
+/**
+ * An allowlist, because a project's `${localEnv:NAME}` (and compose's `${NAME}`) resolves against
+ * this env — so any manager secret left in it is one config line away from the container.
+ */
+export function dockerEnv(passthrough: readonly string[] = []): Record<string, string | undefined> {
+	const extra = new Set(passthrough.map((n) => n.toUpperCase()));
+	const env: Record<string, string | undefined> = {};
+	for (const [name, value] of Object.entries(process.env)) {
+		const upper = name.toUpperCase();
+		if (
+			SPAWN_ENV_NAMES.has(upper) ||
+			extra.has(upper) ||
+			SPAWN_ENV_PREFIXES.some((p) => upper.startsWith(p))
+		) {
+			env[name] = value;
+		}
+	}
+	if (DOCKER_HOST) env.DOCKER_HOST = DOCKER_HOST;
+	return env;
 }
 
 /**
