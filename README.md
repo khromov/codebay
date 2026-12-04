@@ -28,6 +28,22 @@ The UI opens at `http://localhost:6969`. State (SQLite DB + per-instance workspa
 - `CODEBAY_GITHUB_TOKEN` — GitHub token to inject instead of reading `gh auth token` from the host
 - `DISABLE_OPEN_BROWSER=1` — skip opening the browser on startup
 
+## Run with Docker
+
+The GHCR image `ghcr.io/khromov/codebay` runs the manager as a container that drives your **host's** Docker daemon through its mounted socket, so instances run as siblings on the host. Start it with the bundled [`docker-compose.yml`](./docker-compose.yml):
+
+```sh
+export BASIC_AUTH_PASSWORD=change-me
+export CODEBAY_DATA_DIR=/opt/codebay        # default; state lives here
+export CODEBAY_PROJECTS_DIR="$HOME/projects" # default; mounted read-only for the folder picker
+docker compose up -d
+```
+
+Two settings in that file are required:
+
+- **Host networking.** The manager reaches each instance's code-server on `127.0.0.1:<port>`, and instances reach the manager through `host.docker.internal`. The image therefore binds `HOST=0.0.0.0` and **refuses to start without `BASIC_AUTH_PASSWORD`**; `CODEBAY_ALLOW_INSECURE_BIND=1` overrides that (see Configuration).
+- **`DATA_DIR` at the same path on the host and in the container.** `devcontainer up` bind-mounts each workspace copy from under it, and the host's daemon resolves that path on the host.
+
 ## MCP server
 
 Codebay can expose itself to other AI agents over [MCP](https://modelcontextprotocol.io), so an agent
