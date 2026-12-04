@@ -23,6 +23,7 @@
 		copyIgnorePatterns,
 		builtinCopyIgnore,
 		claudeConfigDir,
+		githubExtraHosts,
 		mcpEnabled,
 		mcpToken,
 		mcpUrl,
@@ -70,6 +71,7 @@
 		copyIgnorePatterns: string;
 		builtinCopyIgnore: string;
 		claudeConfigDir: string;
+		githubExtraHosts: string;
 		mcpEnabled: boolean;
 		mcpToken: string;
 		mcpUrl: string;
@@ -120,6 +122,7 @@
 	{copyIgnorePatterns}
 	{builtinCopyIgnore}
 	{claudeConfigDir}
+	{githubExtraHosts}
 	{mcpEnabled}
 	{mcpToken}
 	{mcpUrl}

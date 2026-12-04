@@ -19,6 +19,11 @@ import {
 	DEFAULT_SONNET_MODEL
 } from './container-injections/claude-code-custom.ts';
 import { hostEnvVarPresence, parseHostEnvVarNames } from './container-injections/host-env-vars.ts';
+import {
+	GH_EXTRA_HOSTS_KEY,
+	GH_HOSTNAME,
+	parseGhExtraHosts
+} from './container-injections/github-credentials.ts';
 import { parseCustomEnvVars } from './container-injections/custom-env-vars.ts';
 import { gitIdentityEnabled } from './container-injections/git-identity.ts';
 import {
@@ -239,6 +244,7 @@ export const routes: Record<string, MochiRouteValue> = {
 				builtinCopyIgnore: DEFAULT_COPY_IGNORE,
 				// Blank means "use ~/.claude"; the host dir credentials/skills/statusLine read from.
 				claudeConfigDir: getOption('claude_config_dir') ?? '',
+				githubExtraHosts: getOption(GH_EXTRA_HOSTS_KEY) ?? '',
 				// Not secrets, so the actual values (not just a "set" flag) go to the client.
 				// Blank means "no override" — fall back to the host's git config.
 				mcpEnabled: mcpEnabled(),
@@ -371,6 +377,15 @@ export const routes: Record<string, MochiRouteValue> = {
 				const patterns = str(formData, 'patterns');
 				setOption('copy_ignore_patterns', patterns);
 				return success({ patterns });
+			},
+
+			// An opt-in for hosts like a GHES server, since a sandbox otherwise gets only github.com and its clone host.
+			githubExtraHosts: ({ formData }) => {
+				const hosts = parseGhExtraHosts(str(formData, 'hosts'));
+				const bad = hosts.find((h) => !GH_HOSTNAME.test(h));
+				if (bad) return fail(400, { error: `invalid host: ${bad}` });
+				setOption(GH_EXTRA_HOSTS_KEY, hosts.join(', '));
+				return success({ hosts: hosts.join(', ') });
 			},
 
 			// The host directory Claude config injections read from; blank falls back to ~/.claude.
