@@ -48,9 +48,7 @@ import {
 } from './shell-path.ts';
 import {
 	CHECK_SCRIPT as TTYD_CHECK_SCRIPT,
-	INSTALL_SCRIPT as TTYD_INSTALL_SCRIPT,
-	TTYD_SHA256,
-	TTYD_VERSION
+	INSTALL_SCRIPT as TTYD_INSTALL_SCRIPT
 } from './ttyd.ts';
 import { INSTALL_SCRIPT as CLAUDE_INSTALL_SCRIPT } from './claude-code-install.ts';
 import {
@@ -410,9 +408,11 @@ describe('resolveInjections — mode filtering', () => {
 
 describe.skipIf(POSIX_SHELL_ONLY)('ttyd injection script', () => {
 	const SH = Bun.which('sh') ?? '/bin/sh';
-	// Stands in for the pinned release: its sum replaces the real one, so the happy path can install.
-	const GOOD_TTYD = '#!/bin/sh\necho "ttyd version 1.7.7-test"\n';
-	const GOOD_SUM = new Bun.CryptoHasher('sha256').update(GOOD_TTYD).digest('hex');
+	const RELEASES = 'https://github.com/tsl0922/ttyd/releases';
+	const TAG = '9.9.9';
+	const GOOD_TTYD = '#!/bin/sh\necho "ttyd version 9.9.9-test"\n';
+	const sha256 = (text: string) => new Bun.CryptoHasher('sha256').update(text).digest('hex');
+	const UPSTREAM_ASSETS = ['x86_64', 'aarch64', 'arm', 'armhf', 'i686'];
 	let dir: string;
 	let stubs: string;
 	let bin: string;
@@ -433,6 +433,7 @@ describe.skipIf(POSIX_SHELL_ONLY)('ttyd injection script', () => {
 			`#!${process.execPath}\nconst f = process.argv[2];\nconsole.log(new Bun.CryptoHasher('sha256').update(await Bun.file(f).bytes()).digest('hex') + '  ' + f);\n`,
 			{ mode: 0o755 }
 		);
+		writeFileSync(join(dir, 'location'), `${RELEASES}/tag/${TAG}`);
 	});
 	afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -440,24 +441,42 @@ describe.skipIf(POSIX_SHELL_ONLY)('ttyd injection script', () => {
 		writeFileSync(join(stubs, 'uname'), `#!/bin/sh\necho ${machine}\n`, { mode: 0o755 });
 	}
 
+	// Only `good`'s line carries the served binary's sum, so picking any other line fails the install.
+	function sums(good: string, names = UPSTREAM_ASSETS, trailer = '\n'): void {
+		const lines = names.map((n) => `${n === good ? sha256(GOOD_TTYD) : sha256(n)}  ttyd.${n}`);
+		writeFileSync(join(dir, 'sums'), lines.join('\n') + trailer);
+	}
+
+	// Only the exact lookup the script relies on yields the tag: curl's unfollowed redirect_url, or wget's -S headers.
 	function fetcher(name: 'curl' | 'wget', payload: string, code = 0): void {
 		writeFileSync(join(dir, 'payload'), payload);
+		const location = `$(cat "${dir}/location" 2>/dev/null)`;
+		const resolve =
+			name === 'curl'
+				? `for a; do case "$a" in --location*) follow=1;; --*) ;; -*L*) follow=1;; esac; done\n` +
+					`case " $* " in *" %{redirect_url} "*) [ -n "$follow" ] || printf %s "${location}"; exit 0;; esac\n`
+				: `case " $* " in *" --spider "*) case " $* " in *" -S "*) [ -z "${location}" ] || echo "  Location: ${location}" >&2;; esac; exit 0;; esac\n`;
 		const outFlag = name === 'curl' ? '-o' : '-qO';
 		writeFileSync(
 			join(stubs, name),
-			`#!/bin/sh\nfor a; do case "$a" in https://*) echo "$a" > "${dir}/url";; esac; done\n` +
+			`#!/bin/sh\nfor a; do case "$a" in https://*) u=$a; echo "$a" >> "${dir}/urls";; esac; done\n` +
+				resolve +
 				`while [ $# -gt 0 ]; do [ "$1" = ${outFlag} ] && out=$2; shift; done\n` +
+				`case "$u" in */SHA256SUMS) [ -f "${dir}/sums" ] || exit 22; cat "${dir}/sums" > "$out"; exit 0;; esac\n` +
 				`cat "${dir}/payload" > "$out"\nexit ${code}\n`,
 			{ mode: 0o755 }
 		);
 	}
 
-	function install(asset: keyof typeof TTYD_SHA256 = 'x86_64') {
-		const script = TTYD_INSTALL_SCRIPT.replaceAll('/usr/local/bin', bin).replace(
-			TTYD_SHA256[asset],
-			GOOD_SUM
-		);
-		return Bun.spawnSync([SH, '-c', script], { env: { PATH: `${stubs}:${bin}` } });
+	function requested(): string[] {
+		const file = join(dir, 'urls');
+		return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n') : [];
+	}
+
+	function install() {
+		return Bun.spawnSync([SH, '-c', TTYD_INSTALL_SCRIPT.replaceAll('/usr/local/bin', bin)], {
+			env: { PATH: `${stubs}:${bin}` }
+		});
 	}
 
 	test('tries the package managers before the upstream static binary', () => {
@@ -469,49 +488,121 @@ describe.skipIf(POSIX_SHELL_ONLY)('ttyd injection script', () => {
 		writeFileSync(join(bin, 'ttyd'), GOOD_TTYD, { mode: 0o755 });
 		fetcher('curl', GOOD_TTYD);
 		expect(install().exitCode).toBe(0);
-		expect(existsSync(join(dir, 'url'))).toBe(false);
+		expect(requested()).toEqual([]);
 	});
 
-	const ASSETS = [
+	const ARCHES = [
 		['x86_64', 'x86_64'],
 		['aarch64', 'aarch64'],
 		['armv7l', 'arm'],
 		['i686', 'i686']
 	] as const;
-	for (const [machine, asset] of ASSETS) {
-		test(`installs the pinned ${asset} release, not \`latest\`, once its checksum matches`, () => {
+	for (const [machine, asset] of ARCHES) {
+		test(`installs ttyd.${asset} from one resolved tag, verified against that tag's SHA256SUMS`, () => {
 			arch(machine);
 			fetcher('curl', GOOD_TTYD);
-			expect(install(asset).exitCode).toBe(0);
+			sums(asset);
+			expect(install().exitCode).toBe(0);
 			expect(readFileSync(join(bin, 'ttyd'), 'utf8')).toBe(GOOD_TTYD);
 			expect(readdirSync(bin)).toEqual(['ttyd']);
-			expect(readFileSync(join(dir, 'url'), 'utf8').trim()).toBe(
-				`https://github.com/tsl0922/ttyd/releases/download/${TTYD_VERSION}/ttyd.${asset}`
-			);
+			expect(requested()).toEqual([
+				`${RELEASES}/latest`,
+				`${RELEASES}/download/${TAG}/SHA256SUMS`,
+				`${RELEASES}/download/${TAG}/ttyd.${asset}`
+			]);
 		});
 	}
+
+	test('resolves the tag from wget -S output when there is no curl', () => {
+		fetcher('wget', GOOD_TTYD);
+		sums('x86_64');
+		expect(install().exitCode).toBe(0);
+		expect(readFileSync(join(bin, 'ttyd'), 'utf8')).toBe(GOOD_TTYD);
+		expect(requested().at(-1)).toBe(`${RELEASES}/download/${TAG}/ttyd.x86_64`);
+	});
+
+	for (const name of ['curl', 'wget'] as const) {
+		for (const [why, location] of [
+			['no redirect', null],
+			['a redirect that is not a release tag', 'https://github.com/login'],
+			['a tag with no usable characters', `${RELEASES}/tag/%2e%2e`]
+		] as const) {
+			test(`fails closed when ${name} gets ${why} for the latest release`, () => {
+				if (location === null) rmSync(join(dir, 'location'));
+				else writeFileSync(join(dir, 'location'), location);
+				fetcher(name, GOOD_TTYD);
+				sums('x86_64');
+				const res = install();
+				expect(res.exitCode).not.toBe(0);
+				expect(res.stderr.toString()).toContain('could not resolve the latest ttyd release');
+				expect(readdirSync(bin)).toEqual([]);
+				expect(requested()).toEqual([`${RELEASES}/latest`]);
+			});
+		}
+	}
+
+	test('fails closed when the release has no SHA256SUMS', () => {
+		fetcher('curl', GOOD_TTYD);
+		const res = install();
+		expect(res.exitCode).not.toBe(0);
+		expect(res.stderr.toString()).toContain('could not fetch SHA256SUMS');
+		expect(readdirSync(bin)).toEqual([]);
+		expect(requested()).not.toContain(`${RELEASES}/download/${TAG}/ttyd.x86_64`);
+	});
+
+	test('fails closed when SHA256SUMS has no line for the asset, not even taking ttyd.armhf for ttyd.arm', () => {
+		arch('armv7l');
+		fetcher('curl', GOOD_TTYD);
+		sums('armhf', ['x86_64', 'armhf', 'i686']);
+		const res = install();
+		expect(res.exitCode).not.toBe(0);
+		expect(res.stderr.toString()).toContain('no entry for ttyd.arm');
+		expect(readdirSync(bin)).toEqual([]);
+	});
+
+	test('reads the asset line even when SHA256SUMS has no trailing newline', () => {
+		arch('i686');
+		fetcher('curl', GOOD_TTYD);
+		sums('i686', ['x86_64', 'i686'], '');
+		expect(install().exitCode).toBe(0);
+		expect(readFileSync(join(bin, 'ttyd'), 'utf8')).toBe(GOOD_TTYD);
+	});
+
+	test("rejects bytes that don't match the release's SHA256SUMS entry, even ones that answer --version", () => {
+		fetcher('curl', '#!/bin/sh\necho "ttyd version 6.6.6"\n');
+		sums('x86_64');
+		const res = install();
+		expect(res.exitCode).not.toBe(0);
+		expect(res.stderr.toString()).toContain('did not match its SHA256SUMS entry');
+		expect(readdirSync(bin)).toEqual([]);
+	});
 
 	for (const name of ['curl', 'wget'] as const) {
 		test(`a failed ${name} download fails the install and leaves nothing behind`, () => {
 			// GNU wget opens -O before fetching and curl keeps a partial transfer, so a file does exist.
 			fetcher(name, '', 22);
+			sums('x86_64');
 			expect(install().exitCode).not.toBe(0);
 			expect(readdirSync(bin)).toEqual([]);
 		});
 	}
 
-	test('rejects bytes that are not the pinned release, even ones that answer --version', () => {
-		fetcher('curl', '#!/bin/sh\necho "ttyd version 9.9.9"\n');
+	test('fails closed, before any download, when the image has no sha256sum', () => {
+		rmSync(join(stubs, 'sha256sum'));
+		fetcher('curl', GOOD_TTYD);
+		sums('x86_64');
 		const res = install();
 		expect(res.exitCode).not.toBe(0);
-		expect(res.stderr.toString()).toContain('pinned checksum');
+		expect(res.stderr.toString()).toContain('sha256sum is needed');
 		expect(readdirSync(bin)).toEqual([]);
+		expect(requested()).toEqual([]);
 	});
 
 	test('replaces a non-functional ttyd already on PATH instead of trusting it', () => {
 		// What a failed fetch used to leave behind; the shell "runs" it as an empty script, exit 0.
 		writeFileSync(join(bin, 'ttyd'), '', { mode: 0o755 });
 		fetcher('curl', GOOD_TTYD);
+		sums('x86_64');
 		expect(install().exitCode).toBe(0);
 		expect(readFileSync(join(bin, 'ttyd'), 'utf8')).toBe(GOOD_TTYD);
 	});
@@ -525,6 +616,7 @@ describe.skipIf(POSIX_SHELL_ONLY)('ttyd injection script', () => {
 			}
 		);
 		fetcher('curl', GOOD_TTYD);
+		sums('x86_64');
 		expect(install().exitCode).toBe(0);
 		expect(readFileSync(join(bin, 'ttyd'), 'utf8')).toBe(GOOD_TTYD);
 	});
