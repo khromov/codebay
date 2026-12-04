@@ -1050,6 +1050,102 @@ describe('writeOverrideConfig containerEnv', () => {
 	});
 });
 
+describe('writeOverrideConfig surface secret', () => {
+	let dir: string;
+	const SECRET = 'f'.repeat(64);
+
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), 'codebay-secret-'));
+	});
+	afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+	const readDevcontainer = () =>
+		JSON.parse(readFileSync(join(dir, '.devcontainer', 'codebay.devcontainer.json'), 'utf8'));
+	const write = (
+		mode: 'ide' | 'terminal',
+		secret: string | null,
+		env: { name: string; value: string }[] = []
+	) => writeOverrideConfig(dir, 8001, [], undefined, mode, 'default', env, null, secret);
+
+	test('IDE mode puts code-server on password auth, keyed by HASHED_PASSWORD', async () => {
+		await write('ide', SECRET);
+		const config = readDevcontainer();
+		expect(config.features['ghcr.io/coder/devcontainer-features/code-server:1'].auth).toBe(
+			'password'
+		);
+		expect(config.containerEnv).toEqual({
+			HASHED_PASSWORD: SECRET,
+			CODEBAY_SURFACE_AUTH: 'password'
+		});
+		expect(config.postStartCommand).toContain('--auth ${CODEBAY_SURFACE_AUTH:-none} ');
+	});
+
+	test('terminal mode hands ttyd the secret as its Basic-auth credential', async () => {
+		await write('terminal', SECRET);
+		const config = readDevcontainer();
+		expect(config.containerEnv).toEqual({ CODEBAY_SURFACE_SECRET: SECRET });
+		expect(config.postStartCommand).toContain(
+			'${CODEBAY_SURFACE_SECRET:+-c codebay:$CODEBAY_SURFACE_SECRET} '
+		);
+	});
+
+	test('the secret is never written into the launcher itself', async () => {
+		for (const mode of ['ide', 'terminal'] as const) {
+			await write(mode, SECRET);
+			expect(readDevcontainer().postStartCommand).not.toContain(SECRET);
+		}
+	});
+
+	test('a row without a secret keeps the surface open, as before', async () => {
+		await write('ide', null);
+		const config = readDevcontainer();
+		expect(config.features['ghcr.io/coder/devcontainer-features/code-server:1'].auth).toBe('none');
+		expect(config.containerEnv).toBeUndefined();
+	});
+
+	test('neither the project nor a configured env var can override the credential', async () => {
+		mkdirSync(join(dir, '.devcontainer'), { recursive: true });
+		writeFileSync(
+			join(dir, '.devcontainer', 'devcontainer.json'),
+			JSON.stringify({ image: 'ships/own:1', containerEnv: { HASHED_PASSWORD: 'project' } })
+		);
+		await write('ide', SECRET, [{ name: 'CODEBAY_SURFACE_AUTH', value: 'none' }]);
+		expect(readDevcontainer().containerEnv).toEqual({
+			HASHED_PASSWORD: SECRET,
+			CODEBAY_SURFACE_AUTH: 'password'
+		});
+	});
+
+	// Runs the launcher through a real POSIX shell, which the Windows CI leg doesn't have.
+	test.skipIf(process.platform === 'win32')(
+		'the ttyd launcher expands to a -c credential only when the secret is set',
+		async () => {
+			const bin = join(dir, 'bin');
+			mkdirSync(bin);
+			const out = join(dir, 'argv');
+			writeFileSync(join(bin, 'ttyd'), `#!/bin/sh\nprintf '%s\\n' "$@" > "${out}"\n`, {
+				mode: 0o755
+			});
+			const run = async (env: Record<string, string>) => {
+				rmSync(out, { force: true });
+				const proc = Bun.spawn(['sh', '-c', launchCommandFor('terminal')], {
+					cwd: dir,
+					env: { PATH: `${bin}:${process.env.PATH}`, ...env }
+				});
+				await proc.exited;
+				for (let i = 0; i < 100 && !existsSync(out); i++) await Bun.sleep(10);
+				return readFileSync(out, 'utf8').trim().split('\n');
+			};
+			const withSecret = await run({ CODEBAY_SURFACE_SECRET: SECRET });
+			expect(withSecret.slice(withSecret.indexOf('-c'), withSecret.indexOf('-c') + 2)).toEqual([
+				'-c',
+				`codebay:${SECRET}`
+			]);
+			expect(await run({})).not.toContain('-c');
+		}
+	);
+});
+
 describe('writeOverrideConfig claude restore mount', () => {
 	let dir: string;
 

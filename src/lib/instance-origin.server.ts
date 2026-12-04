@@ -23,9 +23,13 @@ import {
 } from './proxy.server.ts';
 import { idFromHost, parseOriginTemplate, templateOrigin } from './origin-template.ts';
 import { BRIDGE_PATH, ENTER_PATH } from './frame-bridge.ts';
+import { SURFACE_USER } from './devcontainer.server.ts';
 
 /** ttyd's socket path; terminal-mode origins serve nothing else. */
 const TTYD_SOCKET_PATH = '/ws';
+
+/** Under a non-argon2 `HASHED_PASSWORD`, code-server compares this cookie to it verbatim. */
+const CODE_SERVER_SESSION = 'code-server-session';
 
 /** Query parameter a ticketed WebSocket carries; stripped before ttyd sees the URL. */
 export const SOCKET_TICKET_PARAM = 'codebay_ticket';
@@ -207,11 +211,30 @@ function originIs(request: Request, host: string, required: boolean): boolean {
 }
 
 /** Strictly the Basic-Auth-free editor's own traffic: the app password never reaches a container. */
-function upstreamHeaders(headers: Headers): void {
+function upstreamHeaders(headers: Headers, secret: string | null): void {
 	headers.delete('authorization');
-	const cookie = stripCapabilityCookies(headers.get('cookie'));
-	if (cookie) headers.set('cookie', cookie);
+	const kept = (stripCapabilityCookies(headers.get('cookie')) ?? '')
+		.split(';')
+		.filter((part) => part.trim() && part.split('=')[0]!.trim() !== CODE_SERVER_SESSION);
+	// First, since code-server's cookie parser keeps the first of a repeated name.
+	if (secret) kept.unshift(`${CODE_SERVER_SESSION}=${secret}`);
+	if (kept.length) headers.set('cookie', kept.map((part) => part.trim()).join('; '));
 	else headers.delete('cookie');
+}
+
+/** ttyd checks this on top of the handshake's Basic auth, so the browser never needs the secret. */
+export function withTtydAuthToken(token: string): (frame: string | Buffer) => string | Buffer {
+	return (frame) => {
+		let init: unknown;
+		try {
+			init = JSON.parse(typeof frame === 'string' ? frame : frame.toString('utf8'));
+		} catch {
+			return frame;
+		}
+		if (!init || typeof init !== 'object' || Array.isArray(init)) return frame;
+		const out = JSON.stringify({ ...init, AuthToken: token });
+		return typeof frame === 'string' ? out : Buffer.from(out);
+	};
 }
 
 function upstreamPort(row: InstanceRow): number | null {
@@ -221,10 +244,10 @@ function upstreamPort(row: InstanceRow): number | null {
 function upgrade(
 	request: Request,
 	server: InstanceServer,
-	upstreamWsUrl: string
+	relay: Pick<RelayState, 'upstreamWsUrl' | 'upstreamHeaders' | 'rewriteFirstFrame'>
 ): Response | undefined {
 	const subprotocols = requestedSubprotocols(request);
-	const data: SocketData = { relay: { upstreamWsUrl, pending: [], subprotocols } };
+	const data: SocketData = { relay: { ...relay, pending: [], subprotocols } };
 	// Echo the first offered subprotocol back so the browser's handshake confirms it (ttyd offers `tty`).
 	const headers = subprotocols?.[0] ? { 'Sec-WebSocket-Protocol': subprotocols[0] } : undefined;
 	if (server.upgrade(request, { data, headers })) return undefined;
@@ -254,7 +277,14 @@ function terminalSocket(
 	const query = new URLSearchParams(url.search);
 	query.delete(SOCKET_TICKET_PARAM);
 	const search = query.size ? `?${query}` : '';
-	return upgrade(request, server, `ws://127.0.0.1:${port}${url.pathname}${search}`);
+	const token = row.surface_secret ? btoa(`${SURFACE_USER}:${row.surface_secret}`) : null;
+	return upgrade(request, server, {
+		upstreamWsUrl: `ws://127.0.0.1:${port}${url.pathname}${search}`,
+		...(token && {
+			upstreamHeaders: { authorization: `Basic ${token}` },
+			rewriteFirstFrame: withTtydAuthToken(token)
+		})
+	});
 }
 
 /** Added, never replaced, so the upstream's own policy still applies alongside it. */
@@ -348,7 +378,12 @@ export async function handleInstanceRequest(
 	if (port === null) return text(502, 'Instance not running');
 
 	if (isUpgrade) {
-		return upgrade(request, server, `ws://127.0.0.1:${port}${url.pathname}${url.search}`);
+		return upgrade(request, server, {
+			upstreamWsUrl: `ws://127.0.0.1:${port}${url.pathname}${url.search}`,
+			...(row.surface_secret && {
+				upstreamHeaders: { cookie: `${CODE_SERVER_SESSION}=${row.surface_secret}` }
+			})
+		});
 	}
 
 	const refresh =
@@ -356,7 +391,7 @@ export async function handleInstanceRequest(
 			? sessionSetCookie(row.id, encodeSession({ ...session, issuedAt: Date.now() }), secureCookies)
 			: null;
 	let res = await proxyHttp(request, port, url.pathname + url.search, {
-		editHeaders: upstreamHeaders
+		editHeaders: (headers) => upstreamHeaders(headers, row.surface_secret)
 	});
 	if (
 		request.method === 'GET' &&

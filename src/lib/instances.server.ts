@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
@@ -99,12 +100,14 @@ import {
 const effectiveAvatarName = (row: InstanceRow): string => row.avatar ?? pickAvatar(row.id).name;
 
 /**
- * `bridge_token` authenticates the no-Basic-Auth `/api/bridge/` endpoint, so it must never reach the
- * browser — every row handed to a route goes through here. Also resolves the avatar name so the
+ * `bridge_token` authenticates the no-Basic-Auth `/api/bridge/` endpoint and `surface_secret` the
+ * published editor port, so neither may reach the browser — every row handed to a route goes through here. Also resolves the avatar name so the
  * client renders by name (`findAvatar`) and never needs a hash function of its own.
  */
-export function sanitizeInstance(row: InstanceRow): Omit<InstanceRow, 'bridge_token'> {
-	const { bridge_token: _token, ...rest } = row;
+export function sanitizeInstance(
+	row: InstanceRow
+): Omit<InstanceRow, 'bridge_token' | 'surface_secret'> {
+	const { bridge_token: _token, surface_secret: _secret, ...rest } = row;
 	return { ...rest, avatar: effectiveAvatarName(row) };
 }
 
@@ -156,7 +159,11 @@ let secretValuesCache: string[] | null = null;
 
 function getSecretValues(): string[] {
 	if (secretValuesCache === null) {
-		secretValuesCache = customEnvVarValues()
+		// The surface secrets ride `docker run -e` too, which the devcontainer CLI echoes into the log.
+		const surfaceSecrets = allInstances().flatMap((r) =>
+			r.surface_secret ? [r.surface_secret] : []
+		);
+		secretValuesCache = [...customEnvVarValues(), ...surfaceSecrets]
 			.filter((v) => v.length >= 4)
 			.sort((a, b) => b.length - a.length);
 	}
@@ -578,6 +585,12 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		// and it has to be mounted *after* the drain above, or a rebuild would restore a stale mirror.
 		const mirrorDir = claudeMirrorDir(row.id);
 		mkdirSync(mirrorDir, { recursive: true });
+		if (!row.surface_secret) {
+			// Minted here rather than at creation so a row that predates it gets one on its next rebuild.
+			row.surface_secret = randomBytes(32).toString('hex');
+			updateInstance(row.id, { surface_secret: row.surface_secret });
+			invalidateSecretValues();
+		}
 		const { imageSource, configPath, overrideConfigPath } = await writeOverrideConfig(
 			row.workspace_path,
 			row.host_port,
@@ -586,7 +599,8 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 			row.mode,
 			getClaudePermissionMode(),
 			customEnvVarsConfig()?.vars ?? [],
-			mirrorDir
+			mirrorDir,
+			row.surface_secret
 		);
 		updateInstance(row.id, { image_source: imageSource });
 
@@ -760,7 +774,8 @@ export async function createInstance(
 		terminal_split: 0,
 		// Born under the separate-config scheme, so there is never a legacy injection to undo.
 		config_migrated: 1,
-		origin_port: originPort
+		origin_port: originPort,
+		surface_secret: null
 	};
 	insertInstance(row);
 	await ensureInstanceOrigin(row);

@@ -37,6 +37,8 @@ Whatever an instance serves — code-server, an extension's webview, an app behi
 - **Behind a reverse proxy: `INSTANCE_ORIGIN`.** Set `INSTANCE_ORIGIN=https://{id}.codebay.example.com`, point a wildcard DNS name and certificate for `*.codebay.example.com` at your proxy, and forward those hosts — **with the `Host` header preserved** — to `INSTANCE_PORT` (default `PORT + 1`). The instance domain must be a subdomain of the same registrable domain as the UI (`codebay.example.com` → `*.codebay.example.com` works; a different domain makes the editor's cookie third-party, which browsers block).
 - **Not supported:** a proxy that exposes one hostname and one port with no wildcard. There is deliberately no same-origin fallback — it is exactly what this isolation removes.
 
+The port Docker publishes for each editor (code-server, or ttyd in terminal mode) stays on `127.0.0.1` and now also requires a per-instance secret that only Codebay's proxy holds, so another page or program on the same machine can't use it directly. Instances created before this version get their secret on their next **Rebuild**; until then their editor port is open on loopback as before.
+
 ## MCP server
 
 Codebay can expose itself to other AI agents over [MCP](https://modelcontextprotocol.io), so an agent

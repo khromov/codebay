@@ -5,7 +5,7 @@ export interface PortForward {
 	open?: boolean;
 }
 
-/** Mirrors the server's InstanceRow minus `bridge_token`. */
+/** Mirrors the server's InstanceRow minus its secrets (`bridge_token`, `surface_secret`). */
 export interface Instance {
 	id: string;
 	name: string;

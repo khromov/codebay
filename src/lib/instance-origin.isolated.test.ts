@@ -11,9 +11,15 @@ import { BRIDGE_PATH } from './frame-bridge.ts';
 
 const MANAGER = 'http://localhost:6969';
 
+interface StubSocket {
+	path: string;
+	cookie: string | null;
+	authorization: string | null;
+}
+
 /** Echoes what reached it, so a test can assert on exactly what the container would see. */
-function stubUpstream(): Server<{ path: string }> {
-	return Bun.serve<{ path: string }>({
+function stubUpstream(): Server<StubSocket> {
+	return Bun.serve<StubSocket>({
 		port: 0,
 		hostname: '127.0.0.1',
 		fetch(req, server) {
@@ -21,7 +27,11 @@ function stubUpstream(): Server<{ path: string }> {
 			if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
 				const proto = req.headers.get('sec-websocket-protocol')?.split(',')[0]?.trim();
 				return server.upgrade(req, {
-					data: { path: url.pathname + url.search },
+					data: {
+						path: url.pathname + url.search,
+						cookie: req.headers.get('cookie'),
+						authorization: req.headers.get('authorization')
+					},
 					headers: proto ? { 'Sec-WebSocket-Protocol': proto } : undefined
 				})
 					? undefined
@@ -43,7 +53,9 @@ function stubUpstream(): Server<{ path: string }> {
 				ws.send(`hello ${ws.data.path}`);
 			},
 			message(ws, msg) {
-				ws.send(msg);
+				if (msg === 'whoami') {
+					ws.send(JSON.stringify({ cookie: ws.data.cookie, authorization: ws.data.authorization }));
+				} else ws.send(msg);
 			}
 		}
 	});
@@ -58,13 +70,16 @@ async function freePort(): Promise<number> {
 
 interface Inst {
 	row: InstanceRow;
-	upstream: Server<{ path: string }>;
+	upstream: Server<StubSocket>;
 	/** What the browser calls this origin's host. */
 	host: string;
 	origin: string;
 }
 
-async function makeInstance(mode: 'ide' | 'terminal'): Promise<Inst> {
+async function makeInstance(
+	mode: 'ide' | 'terminal',
+	surfaceSecret: string | null = null
+): Promise<Inst> {
 	const upstream = stubUpstream();
 	const originPort = await freePort();
 	const row: InstanceRow = {
@@ -85,7 +100,8 @@ async function makeInstance(mode: 'ide' | 'terminal'): Promise<Inst> {
 		mode,
 		terminal_split: 0,
 		config_migrated: 1,
-		origin_port: originPort
+		origin_port: originPort,
+		surface_secret: surfaceSecret
 	};
 	insertInstance(row);
 	expect(listenForInstance(row.id, originPort)).toBe(true);
@@ -156,14 +172,48 @@ function openSocket(
 	});
 }
 
+/** Sends `frames` once open; resolves with everything received, the upstream's hello first. */
+function exchange(
+	url: string,
+	headers: Record<string, string>,
+	frames: (string | Uint8Array<ArrayBuffer>)[],
+	protocols?: string[]
+): Promise<string[]> {
+	return new Promise((resolve) => {
+		const ws = new WebSocket(url, { headers, protocols } as unknown as string[]);
+		ws.binaryType = 'arraybuffer';
+		const got: string[] = [];
+		const done = () => {
+			clearTimeout(timer);
+			ws.close();
+			resolve(got);
+		};
+		const timer = setTimeout(done, 3000);
+		ws.onopen = () => {
+			for (const frame of frames) ws.send(frame);
+		};
+		ws.onmessage = (e) => {
+			got.push(
+				typeof e.data === 'string' ? e.data : new TextDecoder().decode(e.data as ArrayBuffer)
+			);
+			if (got.length === frames.length + 1) done();
+		};
+		ws.onclose = done;
+	});
+}
+
+const SECRET_A = 'a'.repeat(64);
+const SECRET_TERM = 'c'.repeat(64);
+
 let a: Inst;
+/** Predates the surface secret, as a row not yet rebuilt since upgrading does. */
 let b: Inst;
 let term: Inst;
 
 beforeAll(async () => {
-	a = await makeInstance('ide');
+	a = await makeInstance('ide', SECRET_A);
 	b = await makeInstance('ide');
-	term = await makeInstance('terminal');
+	term = await makeInstance('terminal', SECRET_TERM);
 });
 
 afterAll(() => {
@@ -224,8 +274,60 @@ describe('each instance gets an origin of its own', () => {
 			'sec-fetch-site': 'same-origin'
 		});
 		const seen = (await res.json()) as { cookie: string | null; authorization: string | null };
-		expect(seen.cookie).toBe('theme=dark');
+		expect(seen.cookie).toBe(`code-server-session=${SECRET_A}; theme=dark`);
 		expect(seen.authorization).toBeNull();
+	});
+});
+
+describe('the proxy, not the browser, holds the surface credential', () => {
+	const echo = async (inst: Inst, cookie: string) =>
+		(
+			(await (await at(inst, '/echo', { cookie, 'sec-fetch-site': 'same-origin' })).json()) as {
+				cookie: string | null;
+			}
+		).cookie;
+
+	test("code-server's session cookie comes from the proxy, never from the page", async () => {
+		const cookie = await enter(a);
+		const forged = `code-server-session=forged; ${cookie}; code-server-session =also`;
+		expect(await echo(a, forged)).toBe(`code-server-session=${SECRET_A}`);
+	});
+
+	test('a row that predates the secret sends no session cookie', async () => {
+		const cookie = await enter(b);
+		expect(await echo(b, `${cookie}; theme=dark`)).toBe('theme=dark');
+	});
+
+	test("the editor's WebSocket handshake carries the session cookie", async () => {
+		const cookie = await enter(a);
+		const [, who] = await exchange(
+			`ws://127.0.0.1:${a.row.origin_port}/socket`,
+			{ host: a.host, origin: a.origin, cookie },
+			['whoami']
+		);
+		expect(JSON.parse(who!)).toEqual({
+			cookie: `code-server-session=${SECRET_A}`,
+			authorization: null
+		});
+	});
+
+	test('ttyd gets Basic auth on the handshake and its AuthToken in the first frame', async () => {
+		const url = mint(term, 'socket');
+		const token = btoa(`codebay:${SECRET_TERM}`);
+		const init = new TextEncoder().encode(JSON.stringify({ AuthToken: '', columns: 80, rows: 24 }));
+		const [, first, who] = await exchange(
+			`ws://127.0.0.1:${term.row.origin_port}${url.pathname}${url.search}`,
+			{ host: term.host, origin: MANAGER },
+			[init, 'whoami'],
+			['tty']
+		);
+		expect(JSON.parse(first!)).toEqual({ AuthToken: token, columns: 80, rows: 24 });
+		expect(JSON.parse(who!)).toEqual({ cookie: null, authorization: `Basic ${token}` });
+	});
+
+	test('neither surface URL carries the secret', () => {
+		expect(mint(a, 'frame').href).not.toContain(SECRET_A);
+		expect(mint(term, 'socket').href).not.toContain(SECRET_TERM);
 	});
 });
 

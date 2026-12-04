@@ -92,6 +92,7 @@ function seed(overrides: Partial<InstanceRow> = {}): InstanceRow {
 		terminal_split: 0,
 		config_migrated: 1,
 		origin_port: null,
+		surface_secret: null,
 		...overrides
 	};
 	insertInstance(row);
@@ -112,9 +113,10 @@ afterEach(() => {
 });
 
 describe('sanitizeInstance', () => {
-	test('strips bridge_token and resolves a legacy null avatar to a catalog sprite', () => {
-		const out = sanitizeInstance(seed({ avatar: null }));
+	test('strips both secrets and resolves a legacy null avatar to a catalog sprite', () => {
+		const out = sanitizeInstance(seed({ avatar: null, surface_secret: 'e'.repeat(64) }));
 		expect('bridge_token' in out).toBe(false);
+		expect('surface_secret' in out).toBe(false);
 		expect(avatars.some((a) => a.name === out.avatar)).toBe(true);
 	});
 
@@ -433,6 +435,13 @@ describe('redactSecrets', () => {
 		setOption('custom_env_vars', JSON.stringify([{ name: 'TOKEN', value: 'supersecret' }]));
 		invalidateSecretValues();
 		expect(redactSecrets('echo supersecret')).toBe('echo supersecret');
+	});
+
+	test("masks an instance's surface secret, which docker run echoes as -e", () => {
+		const secret = 'd'.repeat(64);
+		seed({ surface_secret: secret });
+		invalidateSecretValues();
+		expect(redactSecrets(`-e HASHED_PASSWORD=${secret}`)).toBe('-e HASHED_PASSWORD=••••');
 	});
 
 	test('leaves values shorter than 4 chars alone so short strings do not blank the log', () => {

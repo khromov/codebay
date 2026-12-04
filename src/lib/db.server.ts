@@ -40,6 +40,8 @@ export interface InstanceRow {
 	config_migrated: number;
 	/** The manager's own listener port that serves this instance's editor as its own origin. */
 	origin_port: number | null;
+	/** Credential the published surface port demands, so only the manager's proxy can use it. */
+	surface_secret: string | null;
 }
 
 export interface PortForwardRow {
@@ -70,8 +72,8 @@ export function closeDb(): void {
 export function insertInstance(row: InstanceRow): void {
 	db.query(
 		`INSERT INTO instances
-       (id, name, source_path, workspace_path, host_port, container_id, remote_workspace_folder, status, error, created_at, bridge_token, remote_user, image_source, avatar, mode, terminal_split, config_migrated, origin_port)
-     VALUES ($id, $name, $source_path, $workspace_path, $host_port, $container_id, $remote_workspace_folder, $status, $error, $created_at, $bridge_token, $remote_user, $image_source, $avatar, $mode, $terminal_split, $config_migrated, $origin_port)`
+       (id, name, source_path, workspace_path, host_port, container_id, remote_workspace_folder, status, error, created_at, bridge_token, remote_user, image_source, avatar, mode, terminal_split, config_migrated, origin_port, surface_secret)
+     VALUES ($id, $name, $source_path, $workspace_path, $host_port, $container_id, $remote_workspace_folder, $status, $error, $created_at, $bridge_token, $remote_user, $image_source, $avatar, $mode, $terminal_split, $config_migrated, $origin_port, $surface_secret)`
 	).run({
 		$id: row.id,
 		$name: row.name,
@@ -90,7 +92,8 @@ export function insertInstance(row: InstanceRow): void {
 		$mode: row.mode,
 		$terminal_split: row.terminal_split,
 		$config_migrated: row.config_migrated,
-		$origin_port: row.origin_port
+		$origin_port: row.origin_port,
+		$surface_secret: row.surface_secret
 	});
 }
 
@@ -159,7 +162,9 @@ const UPDATABLE_COLUMNS = [
 	// Reassigned when a rebuild finds the recorded port taken over on the host.
 	'host_port',
 	// Assigned lazily for rows that predate per-instance origins, or moved off a taken port.
-	'origin_port'
+	'origin_port',
+	// Minted on the first rebuild of a row that predates it.
+	'surface_secret'
 ] as const;
 
 type UpdatableColumn = (typeof UPDATABLE_COLUMNS)[number];
