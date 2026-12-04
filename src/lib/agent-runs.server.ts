@@ -103,6 +103,16 @@ export function runMirrorPath(runId: string): string {
 
 const mirrorSize = (runId: string) => sizeOnDisk(runMirrorPath(runId));
 
+/** The poll script's state line: exit code, liveness, and the stream's final size once it has exited. */
+function stateFields(stdout: string): string[] {
+	return (markerLine(stdout, STATE_MARKER) ?? '').split('\t').map((f) => f.trim());
+}
+
+/** An exit code proves the stream is final, not that the capped passes have mirrored all of it yet. */
+function behindStream(runId: string, exitRaw: string, sizeRaw: string): boolean {
+	return exitRaw !== '' && mirrorSize(runId) < Number(sizeRaw || 0);
+}
+
 /** Every fetched byte is appended to the mirror, so its mtime is when the run last said anything. */
 function silentForMs(runId: string): number {
 	try {
@@ -187,8 +197,10 @@ function pollScript(runId: string, offset: number): string {
 	return (
 		`${HOME_PRELUDE}d="${d}"; ` +
 		`ex=$(tr -dc '0-9' < "$d/exit" 2>/dev/null); ` +
+		// Sized only after the exit, so it is the whole stream a capped tail has to catch up to.
+		`sz=; [ -n "$ex" ] && sz=$(wc -c 2>/dev/null < "$d/stream.jsonl" | tr -dc '0-9'); ` +
 		`${ALIVE_CHECK(runId)}` +
-		`printf '${STATE_MARKER}%s\\t%s\\n' "$ex" "$alive"; ` +
+		`printf '${STATE_MARKER}%s\\t%s\\t%s\\n' "$ex" "$alive" "$sz"; ` +
 		// run.sh's own trap normally does this; this covers a run that was hard-killed.
 		`if [ -n "$ex" ]; then rm -f "$HOME/${AGENT_RUN_MARKER}"; fi; ` +
 		// Only worth a read once the run is over; tailing it every pass is pure waste.
@@ -524,10 +536,8 @@ function poll(row: AgentRunRow, instance: InstanceRow): Promise<void> {
 		}
 
 		// Read in the script's own order: the state line was captured before these bytes, so an
-		// exit code here guarantees the stream below it is complete.
-		const [exitRaw = '', aliveRaw = ''] = (markerLine(res.stdout, STATE_MARKER) ?? '')
-			.split('\t')
-			.map((f) => f.trim());
+		// exit code here guarantees the stream below it is final.
+		const [exitRaw = '', aliveRaw = '', sizeRaw = ''] = stateFields(res.stdout);
 
 		const bytes = mirrorChunk(row.id, res.stdout);
 		const changed = bytes !== null;
@@ -541,9 +551,15 @@ function poll(row: AgentRunRow, instance: InstanceRow): Promise<void> {
 		// The row may have been cancelled while the exec was out; the mirror still got its bytes.
 		if (getRun(row.id)?.status !== 'running') return;
 
+		// A pass fetches at most POLL_CHUNK_BYTES, and the answer is the stream's last line, so the fold
+		// waits for the mirror to catch up — unless the backlog stops draining, which must not hold the slot.
+		const behind = behindStream(row.id, exitRaw, sizeRaw);
+		if (behind) cursor.missingStrikes = changed ? 0 : cursor.missingStrikes + 1;
+		const exited = exitRaw !== '' && (!behind || cursor.missingStrikes >= MISSING_PROCESS_STRIKES);
+
 		// The terminal fold reads the whole mirror rather than trusting the cursor: a chunk this
 		// process never fetched (a second manager on the same DATA_DIR did) is still on disk.
-		const state = exitRaw ? stateFromMirror(row.id, cursor.state) : cursor.state;
+		const state = exited ? stateFromMirror(row.id, cursor.state) : cursor.state;
 		if (changed) {
 			updateRun(row.id, {
 				session_id: state.sessionId,
@@ -555,16 +571,23 @@ function poll(row: AgentRunRow, instance: InstanceRow): Promise<void> {
 			onRunChanged?.(row.id);
 		}
 
-		if (exitRaw) {
+		if (exited) {
 			const exitCode = Number.parseInt(exitRaw, 10);
 			const stderr = markerLine(res.stdout, ERR_MARKER)?.trim();
 			// The stream's own result text beats stderr, which only fills in on an outright crash.
-			finish(
-				row.id,
-				outcome(row, state, exitCode, stderr || state.result || `claude exited ${exitCode}`)
+			const folded = outcome(
+				row,
+				state,
+				exitCode,
+				stderr || state.result || `claude exited ${exitCode}`
 			);
+			// Folded short of the stream's last line, so the answer is likely missing and must not read as a success.
+			const short = `run output incomplete: mirrored ${mirrorSize(row.id)} of ${sizeRaw} bytes`;
+			finish(row.id, behind ? { ...folded, status: 'error', is_error: 1, error: short } : folded);
 			return;
 		}
+		// Claude is already gone, so neither the timeout nor the liveness strikes below apply.
+		if (behind) return;
 
 		const timeoutMs = optionsOf(row).timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		if (row.started_at && Date.now() - row.started_at > timeoutMs) {
@@ -708,6 +731,7 @@ export async function stopRun(
 	if (!row) throw new Error('Run not found');
 	if (row.status !== 'running' && row.status !== 'queued') return row;
 	// The mirror, not the cursor: after a manager restart no cursor exists until the first pass.
+	const seen = mirrorSize(runId);
 	const state = stateFromMirror(runId, registry.cursors.get(runId)?.state ?? emptyRunState());
 	// Settled before the signal goes out, so a caller that doesn't await (rebuild) still sees the
 	// slot free and the poller stops exec'ing into a container that is on its way out.
@@ -723,7 +747,7 @@ export async function stopRun(
 	const instance = getInstance(row.instance_id);
 	if (instance?.container_id) {
 		await putDown(targetFor(instance), runId);
-		await drainAfterStop(runId, instance);
+		await drainAfterStop(runId, instance, seen);
 	}
 	return getRun(runId)!;
 }
@@ -746,14 +770,24 @@ async function putDown(target: ExecTarget, runId: string): Promise<void> {
  * The poller never visits a cancelled row again, so without this last tail the result claude flushed
  * on SIGINT would sit in the container and never reach the row or the mirror.
  */
-async function drainAfterStop(runId: string, instance: InstanceRow): Promise<void> {
+async function drainAfterStop(runId: string, instance: InstanceRow, seen: number): Promise<void> {
 	await afterInFlight(runId, async () => {
-		const res = await execInContainer(targetFor(instance), {
-			script: waitForExitScript(runId, STOP_DRAIN_SECONDS) + pollScript(runId, mirrorSize(runId)),
-			capture: true,
-			timeoutMs: (STOP_DRAIN_SECONDS + 25) * 1000
-		});
-		if (!res.ok || !mirrorChunk(runId, res.stdout)) return;
+		let wait = waitForExitScript(runId, STOP_DRAIN_SECONDS);
+		// Each tail is capped like a poll pass, so a backlog takes as many as it needs; every one
+		// must make progress, which bounds the loop by the stream's size.
+		for (;;) {
+			const res = await execInContainer(targetFor(instance), {
+				script: wait + pollScript(runId, mirrorSize(runId)),
+				capture: true,
+				timeoutMs: (STOP_DRAIN_SECONDS + 25) * 1000
+			});
+			if (!res.ok || !mirrorChunk(runId, res.stdout)) break;
+			wait = '';
+			const [exitRaw = '', , sizeRaw = ''] = stateFields(res.stdout);
+			if (!behindStream(runId, exitRaw, sizeRaw)) break;
+		}
+		// Against the stop's own snapshot, not this drain: the poll pass it waited out may have fetched the end.
+		if (mirrorSize(runId) === seen) return;
 		const state = stateFromMirror(runId, emptyRunState());
 		updateRun(runId, {
 			session_id: state.sessionId,
