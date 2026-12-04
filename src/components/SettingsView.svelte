@@ -25,6 +25,7 @@
 	import ListOrdered from '@lucide/svelte/icons/list-ordered';
 	import Boxes from '@lucide/svelte/icons/boxes';
 	import Puzzle from '@lucide/svelte/icons/puzzle';
+	import ShieldExclamation from '@lucide/svelte/icons/shield-exclamation-point';
 	import Plug from '@lucide/svelte/icons/plug';
 	import { Toaster } from 'svelte-french-toast';
 	import { TOAST_OPTIONS } from '../toast.ts';
@@ -49,7 +50,8 @@
 		type ClaudePermissionMode,
 		type ClaudeEffortSetting,
 		type ClaudeOutputStyle,
-		type InstanceMode
+		type InstanceMode,
+		ALLOW_INITIALIZE_COMMAND_LABEL
 	} from '../types.ts';
 	import Terminal from '@lucide/svelte/icons/terminal';
 	import LayoutTemplate from '@lucide/svelte/icons/layout-template';
@@ -108,6 +110,7 @@
 		advancedSerialInjections,
 		advancedNoBuildkit,
 		advancedBlockingExtInstall,
+		advancedAllowInitializeCommand,
 		version
 	}: {
 		pet?: AvatarArt;
@@ -155,6 +158,7 @@
 		advancedSerialInjections: boolean;
 		advancedNoBuildkit: boolean;
 		advancedBlockingExtInstall: boolean;
+		advancedAllowInitializeCommand: boolean;
 		version: string;
 	} = $props();
 
@@ -594,6 +598,16 @@
 		set: (v) => (blockingExtInstall = v),
 		setSaving: (v) => (savingBlocking = v),
 		setError: (v) => (blockingError = v)
+	});
+
+	// svelte-ignore state_referenced_locally
+	let allowInitCommand = $state(advancedAllowInitializeCommand);
+	let savingInitCommand = $state(false);
+	let initCommandError = $state<string | null>(null);
+	const initCommandOpts = toggleOpts({
+		set: (v) => (allowInitCommand = v),
+		setSaving: (v) => (savingInitCommand = v),
+		setError: (v) => (initCommandError = v)
 	});
 
 	let clearingVer = $state(false);
@@ -2575,6 +2589,43 @@
 				</form>
 				{#if blockingError}
 					<div class="sub"><div class="msg error">{blockingError}</div></div>
+				{/if}
+
+				<form
+					class="row divided"
+					method="POST"
+					action="?/initializeCommandToggle"
+					{@attach enhance(initCommandOpts)}
+				>
+					<div class="label">
+						<ShieldExclamation size={20} />
+						<div class="text">
+							<div class="name">{ALLOW_INITIALIZE_COMMAND_LABEL}</div>
+							<div class="desc">
+								Let a project's <code>initializeCommand</code> run, which the devcontainer CLI does
+								on the Codebay host as the user running Codebay, not inside the sandbox. While this
+								is on, any project config can run commands on the Codebay host — including one a
+								sandbox (or an MCP <code>write_file</code>) has edited in its own workspace before a
+								rebuild. Applies on the next create or rebuild.
+							</div>
+						</div>
+					</div>
+					<label class="switch">
+						<input
+							type="checkbox"
+							name="enabled"
+							checked={allowInitCommand}
+							disabled={savingInitCommand}
+							onchange={(e) => {
+								allowInitCommand = e.currentTarget.checked;
+								e.currentTarget.form?.requestSubmit();
+							}}
+						/>
+						<span class="track"><span class="thumb"></span></span>
+					</label>
+				</form>
+				{#if initCommandError}
+					<div class="sub"><div class="msg error">{initCommandError}</div></div>
 				{/if}
 
 				<form

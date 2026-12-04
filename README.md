@@ -29,7 +29,7 @@ The UI opens at `http://localhost:6969`. State (SQLite DB + per-instance workspa
 
 ## Security model
 
-A sandbox is only as isolated as its devcontainer config lets it be. Codebay never runs a project's `initializeCommand` (the devcontainer CLI would run it on the Codebay host), but honours the rest of the config as written, along with the images, features and compose files it points to. That covers privileged mode, host mounts, extra `docker run` and build flags, and `${localEnv:…}` substitution from Codebay's own environment, any of which can reach the Docker host or the machine Codebay runs on. The config is also re-read from the sandbox's own workspace on every rebuild, so code running inside a sandbox can change what its next rebuild does. Only create sandboxes from sources you trust.
+A sandbox is only as isolated as its devcontainer config lets it be. Codebay skips a project's `initializeCommand`, which the devcontainer CLI would run on the Codebay host itself, unless you turn on Settings → Advanced → **Run project initializeCommand on the host** — and while that is on, any project config can run commands on the Codebay host, including one a sandbox has edited in its own workspace before a rebuild. Codebay honours the rest of the config as written, along with the images, features and compose files it points to. That covers privileged mode, host mounts, extra `docker run` and build flags, and `${localEnv:…}` substitution from Codebay's own environment, any of which can reach the Docker host or the machine Codebay runs on. The config is also re-read from the sandbox's own workspace on every rebuild, so code running inside a sandbox can change what its next rebuild does. Only create sandboxes from sources you trust.
 
 ## MCP server
 

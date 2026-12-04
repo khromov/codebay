@@ -47,14 +47,17 @@ import {
 } from './docker.server.ts';
 import {
 	AGENT_RUN_MARKER,
+	ALLOW_INITIALIZE_COMMAND_SETTING,
 	copyWorkspace,
 	devcontainerCliAvailable,
 	devcontainerUp,
+	initializeCommandAllowed,
 	INJECTIONS_DONE_FILE,
 	launchCommandFor,
 	readDeclaredContainerPorts,
 	restoreCanonicalConfig,
 	TERMINAL_LAUNCHED_MARKER,
+	validateProjectConfig,
 	writeOverrideConfig
 } from './devcontainer.server.ts';
 import { writeContainerFile } from './container-files.server.ts';
@@ -495,6 +498,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 				row.config_migrated = 1;
 			}
 		}
+		validateProjectConfig(row.workspace_path);
 		// On a rebuild `devcontainer up --remove-existing-container` discards the old container's
 		// ~/.claude, so drain it first; a first boot has no container_id and skips straight past.
 		if (row.container_id) {
@@ -521,7 +525,8 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		// and it has to be mounted *after* the drain above, or a rebuild would restore a stale mirror.
 		const mirrorDir = claudeMirrorDir(row.id);
 		mkdirSync(mirrorDir, { recursive: true });
-		const { imageSource, configPath, overrideConfigPath, droppedInitializeCommand } =
+		const allowInitializeCommand = initializeCommandAllowed();
+		const { imageSource, configPath, overrideConfigPath, initializeCommand } =
 			await writeOverrideConfig(
 				row.workspace_path,
 				row.host_port,
@@ -530,13 +535,17 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 				row.mode,
 				getClaudePermissionMode(),
 				customEnvVarsConfig()?.vars ?? [],
-				mirrorDir
+				mirrorDir,
+				allowInitializeCommand
 			);
 		updateInstance(row.id, { image_source: imageSource });
-		if (droppedInitializeCommand !== undefined) {
+		if (initializeCommand !== undefined) {
+			const shown = JSON.stringify(initializeCommand);
 			appendLog(
 				row.id,
-				`⚠ Skipped the project's initializeCommand, which would run on the Codebay host rather than in the sandbox — run it yourself if the build depends on it: ${JSON.stringify(droppedInitializeCommand)}\n`
+				allowInitializeCommand
+					? `⚠ Running the project's initializeCommand (${shown}) on the Codebay host, as allowed in ${ALLOW_INITIALIZE_COMMAND_SETTING}\n`
+					: `⚠ Skipped the project's initializeCommand (${shown}), which would run on the Codebay host rather than in the sandbox — run it yourself if the build depends on it, or allow it in ${ALLOW_INITIALIZE_COMMAND_SETTING}\n`
 			);
 		}
 
@@ -833,6 +842,7 @@ export function rebuildInstance(id: string, opts: { noCache?: boolean } = {}): I
 	const row = getInstance(id);
 	if (!row) throw new Error('Instance not found');
 	if (inFlight.has(id)) return row; // a build is already in flight
+	validateProjectConfig(row.workspace_path);
 	// The rebuild replaces the container the run's detached process lives in, so it can never
 	// report back — fail it now rather than leaving the poller to time it out.
 	void cancelActiveRun(id, 'the sandbox was rebuilt');
@@ -853,8 +863,16 @@ export function rebuildInstance(id: string, opts: { noCache?: boolean } = {}): I
 /** Returns how many rebuilds were kicked off; each runs in the background. */
 export function rebuildRunningInstancesNoCache(): number {
 	const running = allInstances().filter((r) => r.status === 'running' && r.container_id);
-	for (const row of running) rebuildInstance(row.id, { noCache: true });
-	return running.length;
+	let started = 0;
+	for (const row of running) {
+		try {
+			rebuildInstance(row.id, { noCache: true });
+			started++;
+		} catch (err) {
+			appendLog(row.id, `\n✗ Rebuild skipped: ${(err as Error).message}\n`);
+		}
+	}
+	return started;
 }
 
 /** Single-quote a path for the shell, so a workspace folder with spaces survives the `cd`. */

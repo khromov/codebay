@@ -43,6 +43,10 @@ import {
 import { currentHealthSnapshots } from '../lib/health.server.ts';
 import { proxyPathFor } from '../lib/proxy.server.ts';
 import { PUBLIC_ORIGIN } from '../lib/config.server.ts';
+import {
+	ALLOW_INITIALIZE_COMMAND_SETTING,
+	initializeCommandAllowed
+} from '../lib/devcontainer.server.ts';
 import { CLAUDE_EFFORT_LEVELS, CLAUDE_PERMISSION_MODES, normalizeMode } from '../types.ts';
 import { describeDefaultEffort } from '../container-injections/claude-effort-level.ts';
 
@@ -220,6 +224,13 @@ function toStartOptions(input: RunOptionInput) {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Read per tools/list, so the descriptor follows the setting without a restart. */
+function initializeCommandNote(): string {
+	return initializeCommandAllowed()
+		? `This Codebay currently runs a project's initializeCommand on the Codebay host itself (${ALLOW_INITIALIZE_COMMAND_SETTING}), so a source's config can run commands outside any sandbox.`
+		: `A project's initializeCommand is skipped, since it would run on the Codebay host (a user can allow it in ${ALLOW_INITIALIZE_COMMAND_SETTING}).`;
+}
+
 export function registerTools(server: McpServer<v.GenericSchema>): void {
 	/** Registers a tool whose handler returns a plain payload; `safe` serialises it and traps errors. */
 	function define<E extends v.ObjectEntries>(
@@ -237,7 +248,9 @@ export function registerTools(server: McpServer<v.GenericSchema>): void {
 					'Create an isolated devcontainer sandbox from a Git repo URL or a local folder path on ' +
 					'the Codebay host. The source’s devcontainer config is honoured as written and can give ' +
 					'the container access to the host (privileged mode, host mounts), so only pass sources ' +
-					'you trust. Returns immediately while the container builds in the background; ' +
+					'you trust. ' +
+					initializeCommandNote() +
+					' Returns immediately while the container builds in the background; ' +
 					'poll get_sandbox until status is "running". Pass a prompt to queue an agent run that ' +
 					'starts as soon as the sandbox is up.' +
 					effortToolNote()

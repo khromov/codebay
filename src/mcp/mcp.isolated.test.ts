@@ -540,6 +540,20 @@ describe('the effort level a calling model sees and gets', () => {
 		expect(tools.run_agent!.description).toContain("(currently high, set in Codebay's settings)");
 	});
 
+	test('create_sandbox states whether a project initializeCommand would run on the host', async () => {
+		expect((await listedTools()).create_sandbox!.description).toContain(
+			"A project's initializeCommand is skipped, since it would run on the Codebay host"
+		);
+		setOption('advanced_allow_initialize_command', '1');
+		try {
+			expect((await listedTools()).create_sandbox!.description).toContain(
+				"This Codebay currently runs a project's initializeCommand on the Codebay host itself"
+			);
+		} finally {
+			setOption('advanced_allow_initialize_command', '0');
+		}
+	});
+
 	test('run_agent with no effort runs at the configured level; an explicit one overrides it', async () => {
 		fakeDocker();
 		const headers = await session();

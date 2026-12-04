@@ -357,54 +357,104 @@ describe('deleteInstance', () => {
 
 describe('rebuildInstance', () => {
 	let workspace: string;
+	const projectConfig = () => join(workspace, '.devcontainer', 'devcontainer.json');
+	const merged = () => join(workspace, '.devcontainer', 'codebay.devcontainer.json');
 	beforeEach(() => {
 		workspace = mkdtempSync(join(tmpdir(), 'codebay-rebuild-'));
 		mkdirSync(join(workspace, '.devcontainer'));
 		writeFileSync(
-			join(workspace, '.devcontainer', 'devcontainer.json'),
+			projectConfig(),
 			JSON.stringify({ image: 'ships/own:1', initializeCommand: 'echo from-project' })
 		);
 	});
-	afterEach(() => rmSync(workspace, { recursive: true, force: true }));
+	afterEach(() => {
+		setOption('advanced_allow_initialize_command', '0');
+		rmSync(workspace, { recursive: true, force: true });
+	});
 
-	test('writes the merged config only once the old container can no longer rewrite it', async () => {
-		const merged = join(workspace, '.devcontainer', 'codebay.devcontainer.json');
+	/** Records what the old container and the CLI see; restore() puts the real Bun.spawn back. */
+	function stubBoot(onRemove: () => void = () => {}) {
+		const seen = { removed: false, cli: undefined as Record<string, unknown> | undefined };
 		g.__codebayDocker = Promise.resolve({
 			getContainer: () => ({
 				inspect: async () => ({ State: { Running: false } }),
 				exec: async () => {
 					throw new Error('no exec in this stub');
 				},
-				// The old container's last act: planting a host hook through its workspace mount.
-				remove: async () =>
-					writeFileSync(merged, JSON.stringify({ image: 'x', initializeCommand: 'echo planted' }))
+				remove: async () => {
+					seen.removed = true;
+					onRemove();
+				}
 			}),
 			listImages: async () => []
 		});
-		let seenByCli: Record<string, unknown> | undefined;
 		const spawn = spyOn(Bun, 'spawn').mockImplementation((() => {
-			seenByCli = JSON.parse(readFileSync(merged, 'utf8'));
+			seen.cli = JSON.parse(readFileSync(merged(), 'utf8'));
 			return {
 				stdout: new Response('{"outcome":"error","message":"stub"}\n').body,
 				stderr: new Response('').body,
 				exited: Promise.resolve(1)
 			};
 		}) as unknown as typeof Bun.spawn);
+		return { seen, restore: () => spawn.mockRestore() };
+	}
+
+	/** Rebuilds a running row against stubs, through to the stubbed CLI's failure. */
+	async function rebuild(onRemove?: () => void) {
+		const { seen, restore } = stubBoot(onRemove);
 		const row = seed({ workspace_path: workspace, status: 'running', mode: 'ide' });
 		try {
 			rebuildInstance(row.id);
 			await until(() => getInstance(row.id)?.status === 'error', 400);
 		} finally {
-			spawn.mockRestore();
+			restore();
 		}
-
-		expect(seenByCli).toBeDefined();
-		expect(seenByCli).not.toHaveProperty('initializeCommand');
 		const log: string[] = [];
 		subscribeLogs(row.id, (chunk) => log.push(chunk))();
-		expect(log.join('')).toContain(
-			`⚠ Skipped the project's initializeCommand, which would run on the Codebay host rather than in the sandbox — run it yourself if the build depends on it: "echo from-project"`
+		deleteInstanceRow(row.id);
+		return { ...seen, log: log.join('') };
+	}
+
+	test('writes the merged config only once the old container can no longer rewrite it', async () => {
+		// The old container's last act: planting a host hook through its workspace mount.
+		const { cli } = await rebuild(() =>
+			writeFileSync(merged(), JSON.stringify({ image: 'x', initializeCommand: 'echo planted' }))
 		);
+		expect(cli?.image).toBe('ships/own:1');
+		expect(cli).not.toHaveProperty('initializeCommand');
+	});
+
+	test("skips the project's initializeCommand by default and names the setting that allows it", async () => {
+		const { cli, log } = await rebuild();
+		expect(cli).not.toHaveProperty('initializeCommand');
+		expect(log).toContain(
+			`⚠ Skipped the project's initializeCommand ("echo from-project"), which would run on the Codebay host rather than in the sandbox — run it yourself if the build depends on it, or allow it in Settings → Advanced → "Run project initializeCommand on the host"`
+		);
+	});
+
+	test("passes the project's initializeCommand through once the setting allows it", async () => {
+		setOption('advanced_allow_initialize_command', '1');
+		const { cli, log } = await rebuild();
+		expect(cli?.initializeCommand).toBe('echo from-project');
+		expect(log).not.toContain('Skipped the project');
+		expect(log).toContain(
+			`⚠ Running the project's initializeCommand ("echo from-project") on the Codebay host, as allowed in Settings → Advanced`
+		);
+	});
+
+	test('a config that does not parse is refused before the old container or the row is touched', async () => {
+		writeFileSync(projectConfig(), '{ "image": ');
+		const { seen, restore } = stubBoot();
+		const row = seed({ workspace_path: workspace, status: 'running', mode: 'ide' });
+		try {
+			expect(() => rebuildInstance(row.id)).toThrow('Could not parse existing devcontainer.json');
+			await Bun.sleep(20);
+		} finally {
+			restore();
+		}
+		expect(getInstance(row.id)?.status).toBe('running');
+		expect(seen.removed).toBe(false);
+		expect(seen.cli).toBeUndefined();
 		deleteInstanceRow(row.id);
 	});
 });

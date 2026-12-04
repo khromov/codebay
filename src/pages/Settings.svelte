@@ -56,6 +56,7 @@
 		advancedSerialInjections,
 		advancedNoBuildkit,
 		advancedBlockingExtInstall,
+		advancedAllowInitializeCommand,
 		version
 	}: {
 		pet?: AvatarArt;
@@ -103,6 +104,7 @@
 		advancedSerialInjections: boolean;
 		advancedNoBuildkit: boolean;
 		advancedBlockingExtInstall: boolean;
+		advancedAllowInitializeCommand: boolean;
 		version: string;
 	} = $props();
 </script>
@@ -153,6 +155,7 @@
 	{advancedSerialInjections}
 	{advancedNoBuildkit}
 	{advancedBlockingExtInstall}
+	{advancedAllowInitializeCommand}
 	{version}
 	mochi:hydrate
 />

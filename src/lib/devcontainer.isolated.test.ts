@@ -27,6 +27,7 @@ import {
 	readDeclaredContainerPorts,
 	restoreCanonicalConfig,
 	TERMINAL_LAUNCHED_MARKER,
+	validateProjectConfig,
 	writeOverrideConfig
 } from './devcontainer.server.ts';
 
@@ -1077,13 +1078,64 @@ describe('writeOverrideConfig initializeCommand', () => {
 			const result = await writeOverrideConfig(dir, 8001);
 			expect(readDevcontainer()).not.toHaveProperty('initializeCommand');
 			expect(readDevcontainer().postCreateCommand).toBe('make');
-			expect(result.droppedInitializeCommand).toEqual(cmd);
+			expect(result.initializeCommand).toEqual(cmd);
 		}
 	);
 
 	test('reports nothing dropped for a project without one', async () => {
 		writeProject({ image: 'ships/own:1' });
-		expect((await writeOverrideConfig(dir, 8001)).droppedInitializeCommand).toBeUndefined();
+		expect((await writeOverrideConfig(dir, 8001)).initializeCommand).toBeUndefined();
+	});
+
+	test('passes it through unchanged when the user has allowed it', async () => {
+		const cmd = { a: 'touch /tmp/host-marker', b: ['echo', 'hi'] };
+		writeProject({ image: 'ships/own:1', initializeCommand: cmd });
+		const result = await writeOverrideConfig(
+			dir,
+			8001,
+			[],
+			undefined,
+			'ide',
+			'default',
+			[],
+			null,
+			true
+		);
+		expect(readDevcontainer().initializeCommand).toEqual(cmd);
+		expect(result.initializeCommand).toEqual(cmd);
+	});
+});
+
+describe('validateProjectConfig', () => {
+	let dir: string;
+
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), 'codebay-validate-'));
+	});
+	afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+	test.each([
+		['does not parse', '{ "image": '],
+		['is null', 'null'],
+		['is an array', '[]'],
+		['is a bare value', '42']
+	])('rejects a project config that %s, as the merge itself would', async (_, text) => {
+		mkdirSync(join(dir, '.devcontainer'));
+		writeFileSync(join(dir, '.devcontainer', 'devcontainer.json'), text);
+		expect(() => validateProjectConfig(dir)).toThrow('Could not parse existing devcontainer.json');
+		await expect(writeOverrideConfig(dir, 8001)).rejects.toThrow(
+			'Could not parse existing devcontainer.json'
+		);
+	});
+
+	test('accepts JSONC and a workspace with no config at all', () => {
+		expect(() => validateProjectConfig(dir)).not.toThrow();
+		mkdirSync(join(dir, '.devcontainer'));
+		writeFileSync(
+			join(dir, '.devcontainer', 'devcontainer.json'),
+			'{\n  // comment\n  "image": "x",\n}\n'
+		);
+		expect(() => validateProjectConfig(dir)).not.toThrow();
 	});
 });
 
