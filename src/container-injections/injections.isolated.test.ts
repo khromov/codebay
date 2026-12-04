@@ -4,10 +4,12 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -44,7 +46,12 @@ import {
 	PATH_MARKER_END,
 	PATH_MARKER_START
 } from './shell-path.ts';
-import { INSTALL_SCRIPT as TTYD_INSTALL_SCRIPT } from './ttyd.ts';
+import {
+	CHECK_SCRIPT as TTYD_CHECK_SCRIPT,
+	INSTALL_SCRIPT as TTYD_INSTALL_SCRIPT,
+	TTYD_SHA256,
+	TTYD_VERSION
+} from './ttyd.ts';
 import { INSTALL_SCRIPT as CLAUDE_INSTALL_SCRIPT } from './claude-code-install.ts';
 import {
 	CHECK_SCRIPT as EXT_CHECK_SCRIPT,
@@ -401,17 +408,136 @@ describe('resolveInjections — mode filtering', () => {
 	});
 });
 
-describe('ttyd injection script', () => {
-	test('short-circuits when ttyd is already present', () => {
-		expect(
-			TTYD_INSTALL_SCRIPT.startsWith('if command -v ttyd >/dev/null 2>&1; then exit 0; fi;')
-		).toBe(true);
-	});
+describe.skipIf(POSIX_SHELL_ONLY)('ttyd injection script', () => {
+	const SH = Bun.which('sh') ?? '/bin/sh';
+	// Stands in for the pinned release: its sum replaces the real one, so the happy path can install.
+	const GOOD_TTYD = '#!/bin/sh\necho "ttyd version 1.7.7-test"\n';
+	const GOOD_SUM = new Bun.CryptoHasher('sha256').update(GOOD_TTYD).digest('hex');
+	let dir: string;
+	let stubs: string;
+	let bin: string;
 
-	test('tries package managers and falls back to the upstream static binary', () => {
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), 'codebay-ttyd-'));
+		stubs = join(dir, 'stubs');
+		bin = join(dir, 'bin');
+		for (const d of [stubs, bin]) mkdirSync(d);
+		// No apt-get/apk on this PATH unless a test stubs one, so runs take the static-binary fallback.
+		for (const tool of ['mktemp', 'cut', 'chmod', 'mv', 'rm', 'cat']) {
+			symlinkSync(Bun.which(tool)!, join(stubs, tool));
+		}
+		arch('x86_64');
+		// coreutils' output format, without relying on the host shipping sha256sum (macOS may not).
+		writeFileSync(
+			join(stubs, 'sha256sum'),
+			`#!${process.execPath}\nconst f = process.argv[2];\nconsole.log(new Bun.CryptoHasher('sha256').update(await Bun.file(f).bytes()).digest('hex') + '  ' + f);\n`,
+			{ mode: 0o755 }
+		);
+	});
+	afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+	function arch(machine: string): void {
+		writeFileSync(join(stubs, 'uname'), `#!/bin/sh\necho ${machine}\n`, { mode: 0o755 });
+	}
+
+	function fetcher(name: 'curl' | 'wget', payload: string, code = 0): void {
+		writeFileSync(join(dir, 'payload'), payload);
+		const outFlag = name === 'curl' ? '-o' : '-qO';
+		writeFileSync(
+			join(stubs, name),
+			`#!/bin/sh\nfor a; do case "$a" in https://*) echo "$a" > "${dir}/url";; esac; done\n` +
+				`while [ $# -gt 0 ]; do [ "$1" = ${outFlag} ] && out=$2; shift; done\n` +
+				`cat "${dir}/payload" > "$out"\nexit ${code}\n`,
+			{ mode: 0o755 }
+		);
+	}
+
+	function install(asset: keyof typeof TTYD_SHA256 = 'x86_64') {
+		const script = TTYD_INSTALL_SCRIPT.replaceAll('/usr/local/bin', bin).replace(
+			TTYD_SHA256[asset],
+			GOOD_SUM
+		);
+		return Bun.spawnSync([SH, '-c', script], { env: { PATH: `${stubs}:${bin}` } });
+	}
+
+	test('tries the package managers before the upstream static binary', () => {
 		expect(TTYD_INSTALL_SCRIPT).toContain('apt-get');
 		expect(TTYD_INSTALL_SCRIPT).toContain('apk');
-		expect(TTYD_INSTALL_SCRIPT).toContain('releases/latest/download/ttyd.');
+	});
+
+	test('leaves a working ttyd alone', () => {
+		writeFileSync(join(bin, 'ttyd'), GOOD_TTYD, { mode: 0o755 });
+		fetcher('curl', GOOD_TTYD);
+		expect(install().exitCode).toBe(0);
+		expect(existsSync(join(dir, 'url'))).toBe(false);
+	});
+
+	const ASSETS = [
+		['x86_64', 'x86_64'],
+		['aarch64', 'aarch64'],
+		['armv7l', 'arm'],
+		['i686', 'i686']
+	] as const;
+	for (const [machine, asset] of ASSETS) {
+		test(`installs the pinned ${asset} release, not \`latest\`, once its checksum matches`, () => {
+			arch(machine);
+			fetcher('curl', GOOD_TTYD);
+			expect(install(asset).exitCode).toBe(0);
+			expect(readFileSync(join(bin, 'ttyd'), 'utf8')).toBe(GOOD_TTYD);
+			expect(readdirSync(bin)).toEqual(['ttyd']);
+			expect(readFileSync(join(dir, 'url'), 'utf8').trim()).toBe(
+				`https://github.com/tsl0922/ttyd/releases/download/${TTYD_VERSION}/ttyd.${asset}`
+			);
+		});
+	}
+
+	for (const name of ['curl', 'wget'] as const) {
+		test(`a failed ${name} download fails the install and leaves nothing behind`, () => {
+			// GNU wget opens -O before fetching and curl keeps a partial transfer, so a file does exist.
+			fetcher(name, '', 22);
+			expect(install().exitCode).not.toBe(0);
+			expect(readdirSync(bin)).toEqual([]);
+		});
+	}
+
+	test('rejects bytes that are not the pinned release, even ones that answer --version', () => {
+		fetcher('curl', '#!/bin/sh\necho "ttyd version 9.9.9"\n');
+		const res = install();
+		expect(res.exitCode).not.toBe(0);
+		expect(res.stderr.toString()).toContain('pinned checksum');
+		expect(readdirSync(bin)).toEqual([]);
+	});
+
+	test('replaces a non-functional ttyd already on PATH instead of trusting it', () => {
+		// What a failed fetch used to leave behind; the shell "runs" it as an empty script, exit 0.
+		writeFileSync(join(bin, 'ttyd'), '', { mode: 0o755 });
+		fetcher('curl', GOOD_TTYD);
+		expect(install().exitCode).toBe(0);
+		expect(readFileSync(join(bin, 'ttyd'), 'utf8')).toBe(GOOD_TTYD);
+	});
+
+	test('falls through to the verified download when a package install leaves a ttyd that does not run', () => {
+		writeFileSync(
+			join(stubs, 'apt-get'),
+			`#!/bin/sh\n: > "${bin}/ttyd"; chmod 0755 "${bin}/ttyd"\n`,
+			{
+				mode: 0o755
+			}
+		);
+		fetcher('curl', GOOD_TTYD);
+		expect(install().exitCode).toBe(0);
+		expect(readFileSync(join(bin, 'ttyd'), 'utf8')).toBe(GOOD_TTYD);
+	});
+
+	test('the health check fails for a ttyd that does not run', () => {
+		const check = () =>
+			Bun.spawnSync([SH, '-c', TTYD_CHECK_SCRIPT], { env: { PATH: `${stubs}:${bin}` } })
+				.stdout.toString()
+				.trim();
+		writeFileSync(join(bin, 'ttyd'), '', { mode: 0o755 });
+		expect(check()).toBe('0');
+		writeFileSync(join(bin, 'ttyd'), GOOD_TTYD, { mode: 0o755 });
+		expect(check()).toBe('1');
 	});
 });
 
