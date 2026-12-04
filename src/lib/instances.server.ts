@@ -314,12 +314,45 @@ async function reconcileAndBroadcast(): Promise<void> {
 	await reconcilePreflight();
 }
 
+// A container holds its bridge token, so a hook in a loop must not stack one reconcile per request.
+const RECONCILE_GAP_MS = 250;
+// The Docker client has no timeout, so one wedged `inspect` must not hold every later push hostage.
+const RECONCILE_DEADLINE_MS = 10_000;
+let reconcileLoop: Promise<void> | null = null;
+let reconcileQueued = false;
+
 /**
  * Deliberately skips preflight: this fires on every attention-bridge ping, so
  * re-probing the CLI here would spawn a process per Claude tool-call boundary.
  */
 export function triggerReconcile(): void {
-	void reconcileInstances(true);
+	reconcileQueued = true;
+	reconcileLoop ??= (async () => {
+		try {
+			while (reconcileQueued) {
+				reconcileQueued = false;
+				let deadline: ReturnType<typeof setTimeout> | undefined;
+				try {
+					await Promise.race([
+						reconcileInstances(true),
+						new Promise((resolve) => (deadline = setTimeout(resolve, RECONCILE_DEADLINE_MS)))
+					]);
+				} catch (err) {
+					console.error('[reconcile] failed:', err);
+				} finally {
+					clearTimeout(deadline);
+				}
+				if (reconcileQueued) await Bun.sleep(RECONCILE_GAP_MS);
+			}
+		} finally {
+			reconcileLoop = null;
+		}
+	})();
+}
+
+/** Resolves once every queued reconcile has broadcast, so tests can wait without sleeping. */
+export function reconcileSettled(): Promise<void> {
+	return reconcileLoop ?? Promise.resolve();
 }
 
 export function streamOpen(ws: ServerWebSocket<unknown>): void {
@@ -830,7 +863,7 @@ export function rebuildInstance(id: string, opts: { noCache?: boolean } = {}): I
 	// The rebuild replaces the container the run's detached process lives in, so it can never
 	// report back — fail it now rather than leaving the poller to time it out.
 	void cancelActiveRun(id, 'the sandbox was rebuilt');
-	// Claimed before the broadcast below, which reconciles synchronously: an unclaimed `creating`
+	// Claimed before the broadcast below, which can reconcile synchronously: an unclaimed `creating`
 	// row reads as orphaned, and reconcile would flip it straight back off `creating`.
 	inFlight.add(id);
 	updateInstance(id, { status: 'creating', error: null });
