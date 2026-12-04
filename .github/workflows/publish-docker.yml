@@ -60,7 +60,7 @@ jobs:
       # Build the amd64 image into the local daemon and smoke-test it before the
       # multi-arch push — the Docker equivalent of npm's `bun run verify:package`.
       # The manager serves static assets without a Docker daemon (its client resolves
-      # lazily), so no socket mount or password is needed here.
+      # lazily), so no socket mount is needed; the password is, since HOST=0.0.0.0 refuses to boot without one.
       - name: Build amd64 image for smoke test
         uses: docker/build-push-action@v6
         with:
@@ -71,17 +71,28 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Smoke test — refuses to serve 0.0.0.0 without a password
+        run: |
+          code=0
+          timeout 60 docker run --rm --name codebay-ci-nopw -e DISABLE_OPEN_BROWSER=1 codebay:ci || code=$?
+          docker rm -f codebay-ci-nopw >/dev/null 2>&1 || true
+          if [ "$code" != "1" ]; then
+            echo "::error::expected exit 1 from HOST=0.0.0.0 with no BASIC_AUTH_PASSWORD, got $code"
+            exit 1
+          fi
+
       - name: Smoke test — serves the UI and packaged sounds
         run: |
           docker run -d --name codebay-ci \
             -e HOST=0.0.0.0 -e PORT=6969 -e DISABLE_OPEN_BROWSER=1 \
+            -e BASIC_AUTH_PASSWORD=ci-smoke \
             -p 6969:6969 codebay:ci
           base=http://127.0.0.1:6969
           for i in $(seq 1 40); do
-            curl -sf -o /dev/null "$base/" && break
+            curl -sf -u admin:ci-smoke -o /dev/null "$base/" && break
             sleep 1
           done
-          code=$(curl -s -o /dev/null -w '%{http_code}' "$base/sounds/done.wav")
+          code=$(curl -s -u admin:ci-smoke -o /dev/null -w '%{http_code}' "$base/sounds/done.wav")
           if [ "$code" != "200" ]; then
             echo "::error::GET /sounds/done.wav returned $code — public/ assets are not being served"
             docker logs codebay-ci

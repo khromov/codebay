@@ -1,5 +1,6 @@
+import type { Server } from 'bun';
 import type { Handle } from 'mochi-framework';
-import { BASIC_AUTH_PASSWORD, BASIC_AUTH_USERNAME } from './config.server.ts';
+import { BASIC_AUTH_PASSWORD, BASIC_AUTH_USERNAME, isLoopbackHost } from './config.server.ts';
 import { timingSafeEqualStr } from './crypto.server.ts';
 import { MCP_PATH } from './mcp-auth.server.ts';
 
@@ -22,6 +23,101 @@ function challenge(): Response {
 
 function csrfRejected(): Response {
 	return new Response('Forbidden', { status: 403 });
+}
+
+function tooManyAttempts(waitMs: number): Response {
+	return new Response('Too many failed sign-in attempts — try again later.', {
+		status: 429,
+		headers: { 'Retry-After': String(Math.ceil(waitMs / 1000)) }
+	});
+}
+
+/** Distinct wrong credentials, so a stale one an open tab keeps replaying counts only once. */
+const MAX_GUESSES = 10;
+const BASE_LOCKOUT_MS = 60_000;
+const MAX_LOCKOUT_MS = 60 * 60_000;
+/** Bounds memory against a flood of source addresses. */
+const MAX_TRACKED = 10_000;
+
+interface Strikes {
+	guesses: Set<number | bigint>;
+	lockouts: number;
+	lockedUntil: number;
+	lastSeen: number;
+}
+
+type AuthGlobals = typeof globalThis & {
+	__codebayAuthStrikes?: Map<string, Strikes>;
+	__codebayServer?: Server<undefined>;
+};
+const g = globalThis as AuthGlobals;
+const strikes = (g.__codebayAuthStrikes ??= new Map());
+
+/** `Mochi.ws` upgrade callbacks get no server handle, and the client's address only comes from one. */
+export function pinServer(server: Server<undefined>): void {
+	g.__codebayServer = server;
+}
+
+/** Collapses an IPv6 address to its /64, which one host can otherwise rotate through freely. */
+function prefix64(address: string): string {
+	const [head, tail] = address.split('::');
+	const groups = head ? head.split(':') : [];
+	if (tail !== undefined) {
+		const rest = tail ? tail.split(':') : [];
+		groups.push(...Array<string>(Math.max(0, 8 - groups.length - rest.length)).fill('0'), ...rest);
+	}
+	return `${groups.slice(0, 4).join(':')}::/64`;
+}
+
+/**
+ * Null exempts the request: a local reverse proxy or tunnel funnels every client through
+ * loopback, where one attacker's lockout would shut the owner out too.
+ */
+function clientKey(request: Request, server = g.__codebayServer): string | null {
+	const address = server?.requestIP(request)?.address.replace(/^::ffff:/, '');
+	if (!address || isLoopbackHost(address)) return null;
+	return address.includes(':') ? prefix64(address) : address;
+}
+
+function lockoutRemaining(key: string | null): number {
+	if (key == null) return 0;
+	return Math.max(0, (strikes.get(key)?.lockedUntil ?? 0) - Date.now());
+}
+
+const forgettable = (s: Strikes, now: number) =>
+	now - Math.max(s.lastSeen, s.lockedUntil) > MAX_LOCKOUT_MS;
+
+function recordFailure(key: string, header: string): void {
+	const now = Date.now();
+	let s = strikes.get(key);
+	if (s && forgettable(s, now)) {
+		strikes.delete(key);
+		s = undefined;
+	}
+	if (!s) {
+		if (strikes.size >= MAX_TRACKED) {
+			for (const [k, v] of strikes) if (forgettable(v, now)) strikes.delete(k);
+		}
+		if (strikes.size >= MAX_TRACKED) strikes.delete(strikes.keys().next().value!);
+		s = { guesses: new Set(), lockouts: 0, lockedUntil: 0, lastSeen: now };
+		strikes.set(key, s);
+	}
+	s.lastSeen = now;
+	s.guesses.add(Bun.hash(header));
+	if (s.guesses.size < MAX_GUESSES) return;
+	s.guesses.clear();
+	const lockout = Math.min(BASE_LOCKOUT_MS * 2 ** s.lockouts++, MAX_LOCKOUT_MS);
+	s.lockedUntil = now + lockout;
+	console.warn(`⚠ ${MAX_GUESSES} failed sign-ins from ${key} — locked out for ${lockout / 1000}s.`);
+}
+
+/** Callers check the lockout first, so a locked-out client learns nothing from another guess. */
+function verify(request: Request, key: string | null): boolean {
+	const header = request.headers.get('Authorization');
+	if (credentialsOk(header)) return true;
+	// Only a Basic header is a password guess; a proxied app's own Bearer token isn't.
+	if (key != null && header?.startsWith('Basic ')) recordFailure(key, header);
+	return false;
 }
 
 /**
@@ -51,7 +147,8 @@ export function tokenAuthenticated(pathname: string): boolean {
 export function wsUpgradeAllowed(request: Request): boolean {
 	if (!wsOriginOk(request)) return false;
 	if (!BASIC_AUTH_PASSWORD) return true;
-	return credentialsOk(request.headers.get('Authorization'));
+	const key = clientKey(request);
+	return lockoutRemaining(key) === 0 && verify(request, key);
 }
 
 function credentialsOk(header: string | null): boolean {
@@ -99,6 +196,8 @@ export const basicAuth: Handle = async ({ event, resolve }) => {
 	}
 
 	if (!BASIC_AUTH_PASSWORD) return resolve(event);
-	if (credentialsOk(event.request.headers.get('Authorization'))) return resolve(event);
-	return challenge();
+	const key = clientKey(event.request, event.server);
+	const wait = lockoutRemaining(key);
+	if (wait > 0) return tooManyAttempts(wait);
+	return verify(event.request, key) ? resolve(event) : challenge();
 };

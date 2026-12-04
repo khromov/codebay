@@ -1,6 +1,6 @@
 import { Mochi, sequence, silenceInternalRoutes } from 'mochi-framework';
 import { routes } from './routes.ts';
-import { basicAuth, tokenAuthenticated } from './lib/auth.server.ts';
+import { basicAuth, pinServer, tokenAuthenticated } from './lib/auth.server.ts';
 import { themeHandle } from './lib/theme.server.ts';
 import { PROXY_PREFIX } from './lib/proxy.server.ts';
 import { resumeRuns } from './lib/agent-runs.server.ts';
@@ -8,6 +8,7 @@ import { warnIfBuildStale } from './lib/build-freshness.server.ts';
 import { LOCK_STALE_MS, acquireDataDirLock } from './lib/data-dir-lock.server.ts';
 import { UPLOAD_MAX_BYTES } from './lib/uploads.server.ts';
 import {
+	ALLOW_INSECURE_BIND,
 	APP_VERSION,
 	BASIC_AUTH_PASSWORD,
 	DATA_DIR,
@@ -15,13 +16,23 @@ import {
 	PORT,
 	PUBLIC_ORIGIN,
 	TRUSTED_ORIGINS,
-	ensureMochiKey
+	ensureMochiKey,
+	isLoopbackHost
 } from './lib/config.server.ts';
 
 if (!BASIC_AUTH_PASSWORD) {
 	console.warn('⚠ BASIC_AUTH_PASSWORD is not set — the UI and all instances are unprotected.');
 }
-if (HOST !== '127.0.0.1' && HOST !== 'localhost' && !BASIC_AUTH_PASSWORD) {
+if (!isLoopbackHost(HOST) && !BASIC_AUTH_PASSWORD) {
+	// Past the gate is code execution on the host, and a warning is invisible to a detached container.
+	if (!ALLOW_INSECURE_BIND) {
+		console.error(
+			`✖ Refusing to bind to ${HOST} (non-loopback) without a password — anyone on the network could ` +
+				'reach this server. Set BASIC_AUTH_PASSWORD, bind to 127.0.0.1 with HOST, or set ' +
+				'CODEBAY_ALLOW_INSECURE_BIND=1 to accept the risk.'
+		);
+		process.exit(1);
+	}
 	console.warn(
 		`⚠ Binding to ${HOST} (non-loopback) without a password — anyone on the network can reach this server.`
 	);
@@ -90,6 +101,9 @@ await Mochi.serve({
 		// Dormant while trailingSlash is off, but keeps code-server's subpath safe if it returns.
 		'trailingSlash:redirect': (computed, { url }) =>
 			url.pathname.startsWith(PROXY_PREFIX + '/') ? null : computed
+	},
+	eventHooks: {
+		'mochi:listening': ({ server }) => pinServer(server)
 	},
 	routes
 });
