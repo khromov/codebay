@@ -97,7 +97,7 @@ export function instanceOriginFor(managerOrigin: string, row: InstanceRow): stri
 	return `http://${url.hostname}:${row.origin_port}`;
 }
 
-/** `/?folder=…` mirrors what the iframe used to load under `/p/:id/`. */
+/** Opens the workspace folder, where code-server would otherwise reopen whatever it last had. */
 function editorPath(row: InstanceRow): string {
 	return row.remote_workspace_folder
 		? `/?folder=${encodeURIComponent(row.remote_workspace_folder)}`
