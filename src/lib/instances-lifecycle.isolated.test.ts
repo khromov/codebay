@@ -1,5 +1,8 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
 	deleteInstanceRow,
@@ -12,11 +15,13 @@ import {
 	deleteInstance,
 	invalidateSecretValues,
 	listInstances,
+	rebuildInstance,
 	reconcilesFromDocker,
 	redactSecrets,
 	relaunchSurface,
 	sanitizeInstance,
-	startInstance
+	startInstance,
+	subscribeLogs
 } from './instances.server.ts';
 import { avatars } from '../avatars/index.ts';
 
@@ -347,6 +352,60 @@ describe('deleteInstance', () => {
 
 		expect(events).toEqual(['rm container']);
 		expect(getInstance(row.id)).toBeNull();
+	});
+});
+
+describe('rebuildInstance', () => {
+	let workspace: string;
+	beforeEach(() => {
+		workspace = mkdtempSync(join(tmpdir(), 'codebay-rebuild-'));
+		mkdirSync(join(workspace, '.devcontainer'));
+		writeFileSync(
+			join(workspace, '.devcontainer', 'devcontainer.json'),
+			JSON.stringify({ image: 'ships/own:1', initializeCommand: 'echo from-project' })
+		);
+	});
+	afterEach(() => rmSync(workspace, { recursive: true, force: true }));
+
+	test('writes the merged config only once the old container can no longer rewrite it', async () => {
+		const merged = join(workspace, '.devcontainer', 'codebay.devcontainer.json');
+		g.__codebayDocker = Promise.resolve({
+			getContainer: () => ({
+				inspect: async () => ({ State: { Running: false } }),
+				exec: async () => {
+					throw new Error('no exec in this stub');
+				},
+				// The old container's last act: planting a host hook through its workspace mount.
+				remove: async () =>
+					writeFileSync(merged, JSON.stringify({ image: 'x', initializeCommand: 'echo planted' }))
+			}),
+			listImages: async () => []
+		});
+		let seenByCli: Record<string, unknown> | undefined;
+		const spawn = spyOn(Bun, 'spawn').mockImplementation((() => {
+			seenByCli = JSON.parse(readFileSync(merged, 'utf8'));
+			return {
+				stdout: new Response('{"outcome":"error","message":"stub"}\n').body,
+				stderr: new Response('').body,
+				exited: Promise.resolve(1)
+			};
+		}) as unknown as typeof Bun.spawn);
+		const row = seed({ workspace_path: workspace, status: 'running', mode: 'ide' });
+		try {
+			rebuildInstance(row.id);
+			await until(() => getInstance(row.id)?.status === 'error', 400);
+		} finally {
+			spawn.mockRestore();
+		}
+
+		expect(seenByCli).toBeDefined();
+		expect(seenByCli).not.toHaveProperty('initializeCommand');
+		const log: string[] = [];
+		subscribeLogs(row.id, (chunk) => log.push(chunk))();
+		expect(log.join('')).toContain(
+			`⚠ Skipped the project's initializeCommand, which would run on the Codebay host rather than in the sandbox — run it yourself if the build depends on it: "echo from-project"`
+		);
+		deleteInstanceRow(row.id);
 	});
 });
 

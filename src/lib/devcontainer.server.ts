@@ -612,7 +612,12 @@ export async function writeOverrideConfig(
 	permissionMode: ClaudePermissionMode = 'default',
 	envVars: { name: string; value: string }[] = [],
 	claudeRestoreDir: string | null = null
-): Promise<{ imageSource: string; configPath: string | null; overrideConfigPath: string }> {
+): Promise<{
+	imageSource: string;
+	configPath: string | null;
+	overrideConfigPath: string;
+	droppedInitializeCommand: unknown;
+}> {
 	const isTerminal = mode === 'terminal';
 	const canonical = findDevcontainerConfig(workspaceDir);
 	const target = overrideConfigPath(workspaceDir, canonical);
@@ -669,6 +674,11 @@ export async function writeOverrideConfig(
 				? { [claudeFeatureKey]: {} }
 				: {})
 	};
+
+	// The CLI runs initializeCommand on the Codebay host, outside the sandbox, so a cloned repo (or a
+	// container rewriting its own config before a rebuild) must never get to supply one.
+	const droppedInitializeCommand = config.initializeCommand;
+	delete config.initializeCommand;
 
 	const servedPort = isTerminal ? TTYD_PORT : CODE_SERVER_PORT;
 	// Rendered from scratch rather than merged, so removing a forward actually drops its mapping.
@@ -734,7 +744,12 @@ export async function writeOverrideConfig(
 
 	await writeLocalGitExclude(workspaceDir);
 
-	return { imageSource, configPath: canonical, overrideConfigPath: target };
+	return {
+		imageSource,
+		configPath: canonical,
+		overrideConfigPath: target,
+		droppedInitializeCommand
+	};
 }
 
 /** Where the instance's host-side Claude mirror is mounted, for `claude-history` to restore from. */

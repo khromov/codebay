@@ -1050,6 +1050,43 @@ describe('writeOverrideConfig containerEnv', () => {
 	});
 });
 
+describe('writeOverrideConfig initializeCommand', () => {
+	let dir: string;
+
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), 'codebay-init-'));
+	});
+	afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+	const readDevcontainer = () =>
+		JSON.parse(readFileSync(join(dir, '.devcontainer', 'codebay.devcontainer.json'), 'utf8'));
+
+	const writeProject = (config: Record<string, unknown>) => {
+		mkdirSync(join(dir, '.devcontainer'), { recursive: true });
+		writeFileSync(join(dir, '.devcontainer', 'devcontainer.json'), JSON.stringify(config));
+	};
+
+	test.each([
+		['string', 'touch /tmp/host-marker'],
+		['array', ['touch', '/tmp/host-marker']],
+		['object', { a: 'touch /tmp/host-marker' }]
+	])(
+		'drops a project %s initializeCommand, which the CLI would run on the host',
+		async (_, cmd) => {
+			writeProject({ image: 'ships/own:1', initializeCommand: cmd, postCreateCommand: 'make' });
+			const result = await writeOverrideConfig(dir, 8001);
+			expect(readDevcontainer()).not.toHaveProperty('initializeCommand');
+			expect(readDevcontainer().postCreateCommand).toBe('make');
+			expect(result.droppedInitializeCommand).toEqual(cmd);
+		}
+	);
+
+	test('reports nothing dropped for a project without one', async () => {
+		writeProject({ image: 'ships/own:1' });
+		expect((await writeOverrideConfig(dir, 8001)).droppedInitializeCommand).toBeUndefined();
+	});
+});
+
 describe('writeOverrideConfig claude restore mount', () => {
 	let dir: string;
 

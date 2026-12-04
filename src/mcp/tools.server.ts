@@ -235,7 +235,9 @@ export function registerTools(server: McpServer<v.GenericSchema>): void {
 			get description() {
 				return (
 					'Create an isolated devcontainer sandbox from a Git repo URL or a local folder path on ' +
-					'the Codebay host. Returns immediately while the container builds in the background; ' +
+					'the Codebay host. The source’s devcontainer config is honoured as written and can give ' +
+					'the container access to the host (privileged mode, host mounts), so only pass sources ' +
+					'you trust. Returns immediately while the container builds in the background; ' +
 					'poll get_sandbox until status is "running". Pass a prompt to queue an agent run that ' +
 					'starts as soon as the sandbox is up.' +
 					effortToolNote()
