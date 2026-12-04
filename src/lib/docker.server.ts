@@ -26,6 +26,16 @@ export async function dockerArch(): Promise<string | null> {
 	}
 }
 
+/** Errs towards live, unlike `isRunning`: a caller about to write the workspace may only trust a definite no. */
+export async function mayBeLive(containerId: string): Promise<boolean> {
+	try {
+		const state = (await (await getDocker()).getContainer(containerId).inspect()).State;
+		return state?.Running === true || state?.Restarting === true;
+	} catch (err) {
+		return statusOf(err) !== 404;
+	}
+}
+
 export async function isRunning(containerId: string): Promise<boolean> {
 	try {
 		const info = await (await getDocker()).getContainer(containerId).inspect();
@@ -105,6 +115,69 @@ export async function stopContainer(containerId: string): Promise<boolean> {
 	} catch (err) {
 		return statusOf(err) === 304; // already stopped
 	}
+}
+
+const LOCAL_FOLDER = 'devcontainer.local_folder';
+const COMPOSE_PROJECT = 'com.docker.compose.project';
+const COMPOSE_WORKING_DIR = 'com.docker.compose.project.working_dir';
+const LIVE_STATES = new Set(['running', 'restarting', 'paused']);
+// Capped because a compose service's stop_grace_period, which the workspace controls, applies otherwise.
+const SWEEP_STOP_SECONDS = 10;
+
+/** The CLI lowercases a Windows drive letter in its labels, and Windows paths ignore case anyway. */
+function pathKey(path: string): string {
+	return process.platform === 'win32' ? path.replaceAll('\\', '/').toLowerCase() : path;
+}
+
+/** The project name alone collides across instances of the same repo (`<folder>_devcontainer`). */
+function composeKey(labels: Record<string, string> | undefined): string | null {
+	const project = labels?.[COMPOSE_PROJECT];
+	const workingDir = labels?.[COMPOSE_WORKING_DIR];
+	return project && workingDir ? `${project}\0${pathKey(workingDir)}` : null;
+}
+
+/**
+ * Covers a failed boot's unrecorded primary, compose sidecars and any other read-write bind of the
+ * workspace, leaving `exceptId` to the caller; sidecars also match by label, since Docker Desktop
+ * can report a bind's source in its own path form.
+ */
+export async function stopWorkspaceContainers(
+	workspacePath: string,
+	exceptId: string | null
+): Promise<string[]> {
+	const docker = await getDocker();
+	const all = await docker.listContainers({ all: true });
+	const root = pathKey(workspacePath);
+	const ours = all.filter((c) => {
+		const folder = c.Labels?.[LOCAL_FOLDER];
+		return folder !== undefined && pathKey(folder) === root;
+	});
+	const projects = new Set(ours.map((c) => composeKey(c.Labels)));
+	projects.delete(null);
+	const bindsWorkspace = (c: (typeof all)[number]) =>
+		(c.Mounts ?? []).some((m) => {
+			if (m.Type !== 'bind' || !m.RW || !m.Source) return false;
+			const source = pathKey(m.Source);
+			return source === root || source.startsWith(`${root}/`);
+		});
+	const targets = all.filter(
+		(c) =>
+			c.Id !== exceptId &&
+			LIVE_STATES.has(c.State) &&
+			(ours.includes(c) || projects.has(composeKey(c.Labels)) || bindsWorkspace(c))
+	);
+	const failed: string[] = [];
+	await Promise.all(
+		targets.map(async ({ Id: id }) => {
+			try {
+				await docker.getContainer(id).stop({ t: SWEEP_STOP_SECONDS });
+			} catch (err) {
+				// Already stopped (304) or already gone (404) is the outcome we wanted.
+				if (statusOf(err) !== 304 && statusOf(err) !== 404) failed.push(id.slice(0, 12));
+			}
+		})
+	);
+	return failed;
 }
 
 /** Rebuild-safe removal: volumes survive — the CLI's `--remove-existing-container` is a plain `docker rm -f`, no `-v`. */

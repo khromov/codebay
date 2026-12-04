@@ -1,5 +1,5 @@
-import { chmod, cp, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { cp, mkdir, readFile } from 'node:fs/promises';
+import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { INSTALL_SCRIPT as TMUX_INSTALL_SCRIPT } from '../container-injections/tmux.ts';
@@ -24,6 +24,15 @@ import {
 } from './config.server.ts';
 import { spawnCapture } from './spawn.server.ts';
 import { isTrackedFile, restoreTrackedFile } from './git.server.ts';
+import {
+	CONFINED_TMP_SUFFIX,
+	readConfined,
+	readConfinedSync,
+	removeUnlessRegular,
+	unlinkConfined,
+	UnsafeWorkspacePathError,
+	writeConfined
+} from './workspace-fs.server.ts';
 import { getOption, type InstanceMode } from './db.server.ts';
 import {
 	ALLOW_INITIALIZE_COMMAND_LABEL,
@@ -123,6 +132,7 @@ const MANAGER_GIT_EXCLUDES = [
 	'/.devcontainer/*/codebay-ttyd/',
 	'/.devcontainer/*/codebay-claude/',
 	'*.codebay-backup',
+	`*${CONFINED_TMP_SUFFIX}`,
 	'/.devcontainer/codebay-tmux/',
 	'/.devcontainer/codebay-ttyd/',
 	'/.devcontainer/codebay-claude/',
@@ -573,7 +583,7 @@ export async function readDeclaredContainerPorts(workspaceDir: string): Promise<
 	if (!target) return [];
 	let config: DevcontainerConfig;
 	try {
-		config = JSON.parse(stripJsonc(await readFile(target, 'utf8'))) as DevcontainerConfig;
+		config = JSON.parse(stripJsonc(await readConfined(workspaceDir, target))) as DevcontainerConfig;
 	} catch {
 		return []; // unparseable here surfaces as a clear error later in writeOverrideConfig
 	}
@@ -636,7 +646,7 @@ function parseProjectConfig(path: string, raw: string): DevcontainerConfig {
 /** Sync so a rebuild can refuse a broken config before it cancels a run or touches the old container. */
 export function validateProjectConfig(workspaceDir: string): void {
 	const canonical = findDevcontainerConfig(workspaceDir);
-	if (canonical) parseProjectConfig(canonical, readFileSync(canonical, 'utf8'));
+	if (canonical) parseProjectConfig(canonical, readConfinedSync(workspaceDir, canonical));
 }
 
 /**
@@ -658,6 +668,7 @@ export async function writeOverrideConfig(
 	configPath: string | null;
 	overrideConfigPath: string;
 	initializeCommand: unknown;
+	skipped: string[];
 }> {
 	const isTerminal = mode === 'terminal';
 	const canonical = findDevcontainerConfig(workspaceDir);
@@ -668,7 +679,7 @@ export async function writeOverrideConfig(
 	const imageSource = hadConfig ? 'local' : defaultImage;
 
 	if (canonical) {
-		const raw = await readFile(canonical, 'utf8');
+		const raw = await readConfined(workspaceDir, canonical);
 		config = parseProjectConfig(canonical, raw);
 		// A config restoreCanonicalConfig couldn't clean (injection committed, or no .git to restore
 		// from) must not feed its baked-in injections back into the merge.
@@ -755,35 +766,56 @@ export async function writeOverrideConfig(
 		];
 	}
 
-	await mkdir(join(workspaceDir, '.devcontainer'), { recursive: true }).catch(() => {});
-	await writeFile(target, JSON.stringify(config, null, 2) + '\n', 'utf8');
+	await writeConfined(workspaceDir, target, JSON.stringify(config, null, 2) + '\n');
+	// The CLI rewrites its lockfile beside the config with a plain write, which would follow a link.
+	for (const lockfile of ['devcontainer-lock.json', '.devcontainer-lock.json']) {
+		await removeUnlessRegular(workspaceDir, join(dirname(target), lockfile));
+	}
+	const skipped: string[] = [];
 
 	if (isTerminal) {
-		await writeTtydFeature(featureRoot);
+		await writeTtydFeature(workspaceDir, featureRoot);
 		await writeTerminalLaunchScript(workspaceDir, permissionMode);
 	} else {
 		// Staged next to the config; codeServerLaunch copies it into the user-data dir on first start.
-		await writeFile(
+		await writeConfined(
+			workspaceDir,
 			join(workspaceDir, '.devcontainer', CODE_SERVER_SETTINGS_FILE),
-			JSON.stringify(CODE_SERVER_SETTINGS, null, 2) + '\n',
-			'utf8'
+			JSON.stringify(CODE_SERVER_SETTINGS, null, 2) + '\n'
 		);
 		// The VS Code Terminal task is code-server-only; ttyd runs its own launcher script instead.
-		await writeTerminalTask(workspaceDir, permissionMode);
+		await skipIfUnsafe(skipped, 'the VS Code Terminal task', () =>
+			writeTerminalTask(workspaceDir, permissionMode)
+		);
 	}
 
-	await writeTmuxFeature(featureRoot);
+	await writeTmuxFeature(workspaceDir, featureRoot);
 
-	if (isTerminal && hadConfig) await writeClaudeFeature(featureRoot);
+	if (isTerminal && hadConfig) await writeClaudeFeature(workspaceDir, featureRoot);
 
-	await writeLocalGitExclude(workspaceDir);
+	await skipIfUnsafe(skipped, 'the git excludes', () => writeLocalGitExclude(workspaceDir));
 
 	return {
 		imageSource,
 		configPath: canonical,
 		overrideConfigPath: target,
-		initializeCommand
+		initializeCommand,
+		skipped
 	};
+}
+
+/** Neither extra is worth failing a boot over, e.g. for a project whose `.vscode` is a link elsewhere. */
+async function skipIfUnsafe(
+	skipped: string[],
+	what: string,
+	write: () => Promise<void>
+): Promise<void> {
+	try {
+		await write();
+	} catch (err) {
+		if (!(err instanceof UnsafeWorkspacePathError)) throw err;
+		skipped.push(`${what}: ${err.message}`);
+	}
 }
 
 /** Where the instance's host-side Claude mirror is mounted, for `claude-history` to restore from. */
@@ -850,15 +882,15 @@ export async function restoreCanonicalConfig(
 
 	let content: string;
 	try {
-		content = await readFile(canonical, 'utf8');
-	} catch {
+		content = await readConfined(workspaceDir, canonical);
+	} catch (err) {
+		if (err instanceof UnsafeWorkspacePathError) throw err;
 		return 'none';
 	}
 	if (!content.includes(OVERRIDE_FINGERPRINT)) return 'none';
 
 	// Only a real .git directory can vouch for the file's provenance (same check as the excludes).
-	const gitDir = join(workspaceDir, '.git');
-	if (!existsSync(gitDir) || !statSync(gitDir).isDirectory()) return 'none';
+	if (!isRealGitDir(workspaceDir)) return 'none';
 
 	const relPath = relative(workspaceDir, canonical);
 	const tracked = await isTrackedFile(workspaceDir, relPath);
@@ -866,9 +898,9 @@ export async function restoreCanonicalConfig(
 
 	// The file may hold user edits on top of the injection — stash it before anything destructive.
 	const backup = canonical + LEGACY_BACKUP_SUFFIX;
-	const dropBackup = () => unlink(backup).catch(() => {});
+	const dropBackup = () => unlinkConfined(workspaceDir, backup).catch(() => {});
 	try {
-		await writeFile(backup, content, 'utf8');
+		await writeConfined(workspaceDir, backup, content);
 	} catch {
 		// Best-effort: a failed backup shouldn't block the migration itself.
 	}
@@ -878,7 +910,7 @@ export async function restoreCanonicalConfig(
 			await dropBackup();
 			return 'unknown';
 		}
-		const after = await readFile(canonical, 'utf8').catch(() => null);
+		const after = await readConfined(workspaceDir, canonical).catch(() => null);
 		if (after === content) {
 			// The injection was committed inside the instance, so git has nothing cleaner to offer;
 			// stripLegacyInjections keeps it out of the merge instead.
@@ -891,7 +923,7 @@ export async function restoreCanonicalConfig(
 	// Fingerprinted but untracked: Codebay created it for a config-less project — remove it so the
 	// next merge falls back to the default image again.
 	try {
-		await unlink(canonical);
+		await unlinkConfined(workspaceDir, canonical);
 	} catch {
 		await dropBackup();
 		return 'unknown';
@@ -936,17 +968,15 @@ function stripManagedBlock(text: string): string {
 
 /** Uses `.git/info/exclude` rather than `.gitignore` so the project's own file stays untouched. */
 async function writeLocalGitExclude(workspaceDir: string): Promise<void> {
-	const gitDir = join(workspaceDir, '.git');
 	// Only a real .git directory has info/exclude; a submodule/worktree .git file doesn't.
-	if (!existsSync(gitDir) || !statSync(gitDir).isDirectory()) return;
+	if (!isRealGitDir(workspaceDir)) return;
 
-	const infoDir = join(gitDir, 'info');
-	const excludePath = join(infoDir, 'exclude');
+	const excludePath = join(workspaceDir, '.git', 'info', 'exclude');
 
 	let existing = '';
 	if (existsSync(excludePath)) {
 		try {
-			existing = await readFile(excludePath, 'utf8');
+			existing = await readConfined(workspaceDir, excludePath);
 		} catch {
 			existing = '';
 		}
@@ -965,48 +995,42 @@ async function writeLocalGitExclude(workspaceDir: string): Promise<void> {
 		''
 	].join('\n');
 
-	await mkdir(infoDir, { recursive: true }).catch(() => {});
-	await writeFile(excludePath, existing ? `${existing}\n\n${block}` : block, 'utf8');
+	await writeConfined(workspaceDir, excludePath, existing ? `${existing}\n\n${block}` : block);
 }
 
-async function writeTmuxFeature(featureRoot: string): Promise<void> {
+/** `lstat`, so a `.git` symlinked elsewhere is never mistaken for the workspace's own repo. */
+function isRealGitDir(workspaceDir: string): boolean {
+	return lstatSync(join(workspaceDir, '.git'), { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+async function writeTmuxFeature(workspaceDir: string, featureRoot: string): Promise<void> {
 	const dir = join(featureRoot, TMUX_FEATURE_DIR);
-	await mkdir(dir, { recursive: true }).catch(() => {});
-	await writeFile(
+	await writeConfined(
+		workspaceDir,
 		join(dir, 'devcontainer-feature.json'),
-		JSON.stringify(TMUX_FEATURE_METADATA, null, 2) + '\n',
-		'utf8'
+		JSON.stringify(TMUX_FEATURE_METADATA, null, 2) + '\n'
 	);
-	const installPath = join(dir, 'install.sh');
-	await writeFile(installPath, TMUX_FEATURE_INSTALL, 'utf8');
-	// writeFile's mode only applies on creation; chmod covers rewrites too.
-	await chmod(installPath, 0o755);
+	await writeConfined(workspaceDir, join(dir, 'install.sh'), TMUX_FEATURE_INSTALL, 0o755);
 }
 
-async function writeClaudeFeature(featureRoot: string): Promise<void> {
+async function writeClaudeFeature(workspaceDir: string, featureRoot: string): Promise<void> {
 	const dir = join(featureRoot, CLAUDE_FEATURE_DIR);
-	await mkdir(dir, { recursive: true }).catch(() => {});
-	await writeFile(
+	await writeConfined(
+		workspaceDir,
 		join(dir, 'devcontainer-feature.json'),
-		JSON.stringify(CLAUDE_FEATURE_METADATA, null, 2) + '\n',
-		'utf8'
+		JSON.stringify(CLAUDE_FEATURE_METADATA, null, 2) + '\n'
 	);
-	const installPath = join(dir, 'install.sh');
-	await writeFile(installPath, CLAUDE_FEATURE_INSTALL, 'utf8');
-	await chmod(installPath, 0o755);
+	await writeConfined(workspaceDir, join(dir, 'install.sh'), CLAUDE_FEATURE_INSTALL, 0o755);
 }
 
-async function writeTtydFeature(featureRoot: string): Promise<void> {
+async function writeTtydFeature(workspaceDir: string, featureRoot: string): Promise<void> {
 	const dir = join(featureRoot, TTYD_FEATURE_DIR);
-	await mkdir(dir, { recursive: true }).catch(() => {});
-	await writeFile(
+	await writeConfined(
+		workspaceDir,
 		join(dir, 'devcontainer-feature.json'),
-		JSON.stringify(TTYD_FEATURE_METADATA, null, 2) + '\n',
-		'utf8'
+		JSON.stringify(TTYD_FEATURE_METADATA, null, 2) + '\n'
 	);
-	const installPath = join(dir, 'install.sh');
-	await writeFile(installPath, TTYD_FEATURE_INSTALL, 'utf8');
-	await chmod(installPath, 0o755);
+	await writeConfined(workspaceDir, join(dir, 'install.sh'), TTYD_FEATURE_INSTALL, 0o755);
 }
 
 /** Staged next to the config; TTYD_LAUNCH runs it as ttyd's command. */
@@ -1015,8 +1039,7 @@ async function writeTerminalLaunchScript(
 	permissionMode: ClaudePermissionMode
 ): Promise<void> {
 	const path = join(workspaceDir, '.devcontainer', TTYD_LAUNCH_SCRIPT_FILE);
-	await writeFile(path, ttydLaunchScript(permissionMode), 'utf8');
-	await chmod(path, 0o755);
+	await writeConfined(workspaceDir, path, ttydLaunchScript(permissionMode), 0o755);
 }
 
 /** Replaces the managed task rather than skipping it, so a rebuild picks up command changes. */
@@ -1029,7 +1052,7 @@ async function writeTerminalTask(
 
 	if (existsSync(tasksPath)) {
 		try {
-			config = JSON.parse(stripJsonc(await readFile(tasksPath, 'utf8')));
+			config = JSON.parse(stripJsonc(await readConfined(workspaceDir, tasksPath)));
 		} catch {
 			config = {};
 		}
@@ -1045,8 +1068,7 @@ async function writeTerminalTask(
 		((t as Record<string, { runOn?: string }>).runOptions?.runOn ?? '') === 'folderOpen';
 	config.tasks = [...tasks.filter((t) => !isManagedTask(t)), terminalTask(permissionMode)];
 
-	await mkdir(join(workspaceDir, '.vscode'), { recursive: true }).catch(() => {});
-	await writeFile(tasksPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+	await writeConfined(workspaceDir, tasksPath, JSON.stringify(config, null, 2) + '\n');
 }
 
 export interface UpResult {

@@ -38,12 +38,14 @@ import {
 	dockerAvailable,
 	hostPortsInUse,
 	isRunning,
+	mayBeLive,
 	removeContainer,
 	removeContainerOnly,
 	removeImages,
 	removeOrphanedImages,
 	startContainer,
-	stopContainer
+	stopContainer,
+	stopWorkspaceContainers
 } from './docker.server.ts';
 import {
 	AGENT_RUN_MARKER,
@@ -482,8 +484,40 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 	let containerId: string | null = null;
 	inFlight.add(row.id);
 	try {
+		validateProjectConfig(row.workspace_path);
+		// On a rebuild `devcontainer up --remove-existing-container` discards the old container's
+		// ~/.claude, so drain it first; a first boot has no container_id and skips straight past.
+		if (row.container_id) {
+			stopLogCapture(row.id);
+			await runCapturePass(row).catch(() => undefined);
+		}
+		await rescueHijackedPort(row);
+		// Writing the merged config with one of these still up would let it rewrite the file before
+		// the CLI reads it, so one that won't stop fails the boot instead.
+		const stuck = await stopWorkspaceContainers(row.workspace_path, row.container_id);
+		if (stuck.length) {
+			throw new Error(
+				`Could not stop container(s) ${stuck.join(', ')}, which can write to the workspace — stop them and rebuild`
+			);
+		}
+		// Removed before the merged config below is written, or its read-write workspace mount would let
+		// it rewrite that file before the CLI reads it. By ID, because the CLI's --remove-existing-container
+		// skips a container whose devcontainer.config_file label differs, which would keep the host port.
+		if (row.container_id && !(await removeContainerOnly(row.container_id))) {
+			// Only a live one can still rewrite the merged config; a dead leftover just risks the port.
+			if (await mayBeLive(row.container_id)) {
+				throw new Error(
+					`Could not remove the previous container (${row.container_id.slice(0, 12)}), which can still write to the workspace — remove it and rebuild`
+				);
+			}
+			appendLog(
+				row.id,
+				`⚠ Could not remove the previous container (${row.container_id.slice(0, 12)}) — if the boot fails on a busy port, remove it manually\n`
+			);
+		}
 		// Migrates instances created before the merged config moved to its own file — one-shot per
-		// instance, so a later rebuild can never claw back a config the user has since edited.
+		// instance, so a later rebuild can never claw back a config the user has since edited. Placed
+		// after the sweep above so no container can swap a path under its writes.
 		if (!row.config_migrated) {
 			const migrated = await restoreCanonicalConfig(row.workspace_path);
 			if (migrated === 'restored' || migrated === 'deleted') {
@@ -498,23 +532,6 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 				row.config_migrated = 1;
 			}
 		}
-		validateProjectConfig(row.workspace_path);
-		// On a rebuild `devcontainer up --remove-existing-container` discards the old container's
-		// ~/.claude, so drain it first; a first boot has no container_id and skips straight past.
-		if (row.container_id) {
-			stopLogCapture(row.id);
-			await runCapturePass(row).catch(() => undefined);
-		}
-		await rescueHijackedPort(row);
-		// Removed before the merged config below is written, or its read-write workspace mount would let
-		// it rewrite that file before the CLI reads it. By ID, because the CLI's --remove-existing-container
-		// skips a container whose devcontainer.config_file label differs, which would keep the host port.
-		if (row.container_id && !(await removeContainerOnly(row.container_id))) {
-			appendLog(
-				row.id,
-				`⚠ Could not remove the previous container (${row.container_id.slice(0, 12)}) — if the boot fails on a busy port, remove it manually\n`
-			);
-		}
 		const forwards = listForwards(row.id).map((f) => ({
 			container_port: f.container_port,
 			host_port: f.host_port
@@ -526,7 +543,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		const mirrorDir = claudeMirrorDir(row.id);
 		mkdirSync(mirrorDir, { recursive: true });
 		const allowInitializeCommand = initializeCommandAllowed();
-		const { imageSource, configPath, overrideConfigPath, initializeCommand } =
+		const { imageSource, configPath, overrideConfigPath, initializeCommand, skipped } =
 			await writeOverrideConfig(
 				row.workspace_path,
 				row.host_port,
@@ -539,6 +556,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 				allowInitializeCommand
 			);
 		updateInstance(row.id, { image_source: imageSource });
+		for (const why of skipped) appendLog(row.id, `⚠ Skipped ${why}\n`);
 		if (initializeCommand !== undefined) {
 			const shown = JSON.stringify(initializeCommand);
 			appendLog(
