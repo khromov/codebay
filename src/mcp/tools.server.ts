@@ -41,7 +41,6 @@ import {
 	writeWorkspaceFile
 } from '../lib/sandbox-ops.server.ts';
 import { currentHealthSnapshots } from '../lib/health.server.ts';
-import { proxyPathFor } from '../lib/proxy.server.ts';
 import { PUBLIC_ORIGIN } from '../lib/config.server.ts';
 import { CLAUDE_EFFORT_LEVELS, CLAUDE_PERMISSION_MODES, normalizeMode } from '../types.ts';
 import { describeDefaultEffort } from '../container-injections/claude-effort-level.ts';
@@ -83,8 +82,12 @@ function requireRunning(id: string) {
 	return row;
 }
 
-/** The IDE link is what makes a sandbox inspectable by a human, so every sandbox payload carries it. */
-const ideUrl = (id: string) => `${PUBLIC_ORIGIN}${proxyPathFor(id)}`;
+/**
+ * The IDE link is what makes a sandbox inspectable by a human, so every sandbox payload carries it.
+ * It points at the shell, which mints the editor's single-use ticket; the editor's own origin
+ * can't be linked to directly.
+ */
+const ideUrl = (id: string) => `${PUBLIC_ORIGIN}/ide/${id}`;
 
 const healthFor = (id: string) => currentHealthSnapshots().find((s) => s.id === id)?.health ?? null;
 

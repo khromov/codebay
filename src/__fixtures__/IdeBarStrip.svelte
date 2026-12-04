@@ -18,6 +18,7 @@
 		avatar: null,
 		mode: 'ide',
 		terminal_split: 0,
+		origin_port: null,
 		git_branch: null,
 		attention: null,
 		forwarded_ports: [],

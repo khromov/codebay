@@ -60,7 +60,11 @@ import {
 import { writeContainerFile } from './container-files.server.ts';
 import { execInContainer, type ExecTarget } from './exec.server.ts';
 import { clearAttention, getAttention } from './bridge.server.ts';
-import { proxyPathFor } from './proxy.server.ts';
+import {
+	instanceOriginMode,
+	listenForInstance,
+	stopListeningForInstance
+} from './instance-origin.server.ts';
 import { resolveInjectionStages } from './injections.server.ts';
 import { cloneRepo, readGitBranch } from './git.server.ts';
 import { isRepoUrl, parseRepoUrl } from './repo-url.ts';
@@ -408,6 +412,35 @@ async function allocatePort(): Promise<number> {
 	return port;
 }
 
+/**
+ * Port mode only: each instance's editor is served by its own manager listener, so its origin is
+ * distinct from the manager's and every sibling's. A port something else has since taken moves.
+ */
+async function ensureInstanceOrigin(row: InstanceRow): Promise<void> {
+	if (instanceOriginMode() !== 'port') return;
+	for (let attempt = 0; attempt < 3; attempt++) {
+		if (row.origin_port && listenForInstance(row.id, row.origin_port)) return;
+		const stale = row.origin_port;
+		row.origin_port = await allocatePort();
+		updateInstance(row.id, { origin_port: row.origin_port });
+		if (stale)
+			console.warn(
+				`⚠ Instance ${row.id}: origin port ${stale} is taken, moving to ${row.origin_port}`
+			);
+	}
+	console.warn(`⚠ Instance ${row.id}: could not bind an origin port; its editor is unreachable`);
+}
+
+/** Boot-time: rows that predate per-instance origins get a port here, the rest get their listener back. */
+export async function ensureInstanceOrigins(): Promise<number[]> {
+	const ports: number[] = [];
+	for (const row of allInstances()) {
+		await ensureInstanceOrigin(row);
+		if (row.origin_port) ports.push(row.origin_port);
+	}
+	return ports;
+}
+
 async function assertDir(path: string): Promise<void> {
 	let info;
 	try {
@@ -642,7 +675,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		updateInstance(row.id, { status: 'running' });
 		row.status = 'running';
 
-		appendLog(row.id, `\n✓ Instance running — open it via the proxy at ${proxyPathFor(row.id)}\n`);
+		appendLog(row.id, `\n✓ Instance running — open it from the Codebay dashboard\n`);
 		triggerReconcile();
 	} catch (err) {
 		// The launcher waits minutes for the sentinel, so a boot that will never write it must say so.
@@ -706,6 +739,7 @@ export async function createInstance(
 	const folderName =
 		base.toLowerCase() === basename(claudeMirrorDir(id)) ? `${base}-workspace` : base;
 	const hostPort = await allocatePort();
+	const originPort = instanceOriginMode() === 'port' ? await allocatePort() : null;
 	const row: InstanceRow = {
 		id,
 		name: uniqueName(name?.trim() || base),
@@ -725,9 +759,11 @@ export async function createInstance(
 		mode: opts.mode ?? getDefaultMode(),
 		terminal_split: 0,
 		// Born under the separate-config scheme, so there is never a legacy injection to undo.
-		config_migrated: 1
+		config_migrated: 1,
+		origin_port: originPort
 	};
 	insertInstance(row);
+	await ensureInstanceOrigin(row);
 	// Strip the de-dup `#2` suffix so the recent-folders list keeps the base name.
 	recordFolder(source, row.name.replace(/ #\d+$/, ''));
 	triggerReconcile();
@@ -987,6 +1023,7 @@ export async function deleteInstance(id: string): Promise<void> {
 	await rm(join(INSTANCES_DIR, id), { recursive: true, force: true });
 	deleteForwards(id);
 	deleteInstanceRow(id);
+	stopListeningForInstance(id);
 	registry.delete(id);
 	clearAttention(id);
 	triggerReconcile();

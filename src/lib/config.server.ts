@@ -98,6 +98,13 @@ export const TRUSTED_ORIGINS = (process.env.TRUSTED_ORIGINS || '')
 	.filter(Boolean);
 
 /**
+ * Opt-in for reverse proxies, e.g. `https://{id}.codebay.example.com`: every instance origin is
+ * then served by one listener on INSTANCE_PORT, keyed by Host. Unset, each instance gets its own port.
+ */
+export const INSTANCE_ORIGIN = process.env.INSTANCE_ORIGIN?.trim() || '';
+export const INSTANCE_PORT = Number(process.env.INSTANCE_PORT) || PORT + 1;
+
+/**
  * Set to skip host-credential discovery, e.g. on a server with no Keychain.
  * A token entered in Settings still outranks these; see the credential injections.
  */

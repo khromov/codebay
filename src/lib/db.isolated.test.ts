@@ -42,7 +42,8 @@ function makeInstance(id: string, hostPort: number): InstanceRow {
 		avatar: null,
 		mode: 'ide',
 		terminal_split: 0,
-		config_migrated: 1
+		config_migrated: 1,
+		origin_port: null
 	};
 }
 

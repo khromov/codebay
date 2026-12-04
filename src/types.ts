@@ -25,6 +25,8 @@ export interface Instance {
 	mode: InstanceMode;
 	/** Terminal mode only: 1 when the scratch-shell pane was left open, so a reload restores it. */
 	terminal_split: number;
+	/** The manager port serving this instance's editor as its own origin; null in host-template mode. */
+	origin_port: number | null;
 	/** Polled per reconcile rather than persisted; null if unknown. */
 	git_branch: string | null;
 	attention: 'done' | 'waiting' | null;
@@ -152,14 +154,6 @@ export interface Preflight {
 	defaultMode: InstanceMode;
 	/** Whether the drop/paste upload zones are armed; the stream keeps it current. */
 	uploadEnabled: boolean;
-}
-
-/** Same-origin so the app's Basic Auth covers the editor too. */
-export function ideUrl(instance: Instance): string {
-	const base = `/p/${instance.id}/`;
-	return instance.remote_workspace_folder
-		? `${base}?folder=${encodeURIComponent(instance.remote_workspace_folder)}`
-		: base;
 }
 
 export interface DirEntry {
