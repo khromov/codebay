@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR, LOGS_DIR } from './config.server.ts';
+import { HOME_PRELUDE } from './container-files.server.ts';
 import {
 	deleteInstanceRow,
 	getRun,
@@ -22,6 +23,7 @@ import {
 	type InstanceRow
 } from './db.server.ts';
 import {
+	CLEAR_STALE_RUN_MARKER,
 	PROMPT_MAX_BYTES,
 	pollRunNow,
 	runDetail,
@@ -846,4 +848,58 @@ describe('stopRun', () => {
 
 test('run mirrors live in the shared logs dir, so they outlive the sandbox', () => {
 	expect(runMirrorPath('abc')).toBe(join(LOGS_DIR, 'run-abc.jsonl'));
+});
+
+// The check reads /proc, which only a Linux container (or host) has.
+describe.skipIf(process.platform !== 'linux')('clearing a stale agent-run marker', () => {
+	let home: string;
+	const marker = () => join(home, '.codebay-agent-active');
+
+	beforeEach(() => {
+		home = join(DATA_DIR, `marker-${crypto.randomUUID()}`);
+		mkdirSync(join(home, '.codebay', 'runs', 'r1'), { recursive: true });
+		writeFileSync(join(home, '.codebay', 'runs', 'r1', 'run.sh'), 'sleep 30\n');
+		writeFileSync(marker(), '');
+	});
+	afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+	/** The home lookup resolves the real user's home, so point it at the fixture instead. */
+	function clear(): void {
+		const script = CLEAR_STALE_RUN_MARKER.replace(HOME_PRELUDE, 'h="$HOME"; ');
+		expect(script).not.toContain('eval echo');
+		Bun.spawnSync(['bash', '-c', script], { env: { HOME: home, PATH: process.env.PATH } });
+	}
+
+	function writePgid(pid: number): void {
+		writeFileSync(join(home, '.codebay', 'runs', 'r1', 'pgid'), String(pid));
+	}
+
+	// A relaunch can't tell a restart from a fresh monitor (a manager restart, an inspect blip) whose
+	// probe merely failed, so the marker itself has to know whether its run survived.
+	test('keeps the marker while the run that owns it is alive', () => {
+		const run = Bun.spawn(['bash', join(home, '.codebay', 'runs', 'r1', 'run.sh')]);
+		try {
+			writePgid(run.pid);
+			clear();
+			expect(existsSync(marker())).toBe(true);
+		} finally {
+			run.kill();
+		}
+	});
+
+	test('clears it once that run is gone, even when its pid now belongs to something else', () => {
+		const other = Bun.spawn(['sleep', '30']);
+		try {
+			writePgid(other.pid);
+			clear();
+			expect(existsSync(marker())).toBe(false);
+		} finally {
+			other.kill();
+		}
+	});
+
+	test('clears it when no run ever recorded a pgid', () => {
+		clear();
+		expect(existsSync(marker())).toBe(false);
+	});
 });

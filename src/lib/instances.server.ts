@@ -46,7 +46,6 @@ import {
 	stopContainer
 } from './docker.server.ts';
 import {
-	AGENT_RUN_MARKER,
 	copyWorkspace,
 	devcontainerCliAvailable,
 	devcontainerUp,
@@ -76,7 +75,13 @@ import {
 	syncHealthMonitors
 } from './health.server.ts';
 import { runCapturePass, stopLogCapture, syncLogCapture } from './log-capture.server.ts';
-import { currentRunSummaries, runSummary, setRunChangeHook, stopRun } from './agent-runs.server.ts';
+import {
+	CLEAR_STALE_RUN_MARKER,
+	currentRunSummaries,
+	runSummary,
+	setRunChangeHook,
+	stopRun
+} from './agent-runs.server.ts';
 import { isHostPortBindable, pickBindablePort } from './ports.server.ts';
 import { pickAvatar, pickUniqueAvatar } from '../avatars/pick.server.ts';
 import { uploadEnabled } from './uploads.server.ts';
@@ -745,7 +750,13 @@ export async function listInstances(): Promise<Instance[]> {
 			if (!row.container_id || !reconcilesFromDocker(row, inFlight)) return;
 			const running = await isRunning(row.container_id);
 			const next: InstanceStatus = running ? 'running' : 'stopped';
-			if (next !== row.status) {
+			// Re-read, since a rebuild may have claimed the row during the inspect and its `creating` must win.
+			const fresh = getInstance(row.id);
+			if (
+				next !== row.status &&
+				fresh?.status === row.status &&
+				fresh.container_id === row.container_id
+			) {
 				// Only reachable for a `creating` row whose boot died with the manager, and its
 				// injections will never finish — so stop the container-side launcher waiting on them.
 				if (row.status === 'creating') {
@@ -787,7 +798,7 @@ export async function listInstances(): Promise<Instance[]> {
 		});
 		forwards.set(f.instance_id, list);
 	}
-	return rows.map((row) => ({
+	return current.map((row) => ({
 		...sanitizeInstance(row),
 		// Resolve legacy null rows to their hashed sprite here so the client only sees an
 		// unresolvable name when a persisted sprite was actually removed from the catalog.
@@ -895,23 +906,25 @@ function quote(value: string): string {
 	return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+/** Long enough for the blocking extension-install option, which runs inside the launcher. */
+const RELAUNCH_TIMEOUT_MS = 10 * 60_000;
+
 /**
  * A plain `docker start` never re-runs `postStartCommand` and neither surface has an entrypoint of
- * its own, so this is what brings either back. Both launchers probe their own port first, so
- * re-running one against a healthy container is a no-op.
+ * its own, so this is what brings either back. Resolves false only when the launcher never ran, so
+ * a caller knows a retry can't start a second copy beside one still installing.
  */
-export async function relaunchSurface(row: InstanceRow): Promise<void> {
-	if (!row.container_id) return;
+export async function relaunchSurface(row: InstanceRow): Promise<boolean> {
+	if (!row.container_id) return true;
 
 	// No run survives a container restart, but its marker does when the container was stopped out
 	// from under it — left in place, every launcher would keep opening a plain shell instead of Claude.
-	const steps: string[] = [`rm -f "$HOME/${AGENT_RUN_MARKER}"`];
+	const steps: string[] = [CLEAR_STALE_RUN_MARKER];
 	// The folderOpen task's run-once gate is meant to span one container run, but the marker file
 	// outlives it — left in place, a restarted IDE container never reopens the Claude terminal.
 	if (row.mode !== 'terminal') steps.push(`rm -f "$HOME/${TERMINAL_LAUNCHED_MARKER}"`);
 	// Only launch a surface that is actually down, so a healthy one never gets a second daemon.
 	if (!(await surfaceAccessible(row.host_port))) steps.push(launchCommandFor(row.mode));
-	if (!steps.length) return;
 
 	// Both launchers resolve paths off `$PWD`, which under postStartCommand is the workspace
 	// folder; an exec only inherits the image's WorkingDir, so re-establish it explicitly.
@@ -920,11 +933,12 @@ export async function relaunchSurface(row: InstanceRow): Promise<void> {
 		: '';
 	const res = await execInContainer(
 		{ containerId: row.container_id, remoteUser: row.remote_user },
-		{ script: cd + steps.join('; ') }
+		{ script: cd + steps.join('; '), timeoutMs: RELAUNCH_TIMEOUT_MS }
 	);
 	if (!res.ok) {
 		appendLog(row.id, `⚠ Could not relaunch ${surfaceLabel(row.mode)}: ${res.error}\n`);
 	}
+	return res.ok || res.timedOut === true;
 }
 
 export async function startInstance(id: string): Promise<InstanceRow> {

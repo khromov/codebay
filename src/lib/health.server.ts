@@ -13,8 +13,6 @@ interface Monitor {
 	timer: ReturnType<typeof setTimeout>;
 	startedAt: number;
 	everAccessible: boolean;
-	/** The container start the last tick saw, so only a start not seen before can trigger a relaunch. */
-	lastStart: string | null;
 	row: InstanceRow;
 	/** The probe in flight, so `probeNow` never runs a second one beside it. */
 	pending: Promise<void>;
@@ -23,6 +21,24 @@ interface Monitor {
 // Pin to globalThis so dev-mode hot reload doesn't orphan the interval timers.
 const globalForHealth = globalThis as unknown as { __codebayHealth?: Map<string, Monitor> };
 const monitors: Map<string, Monitor> = (globalForHealth.__codebayHealth ??= new Map());
+
+/** Tries per container start, so a transient exec failure doesn't leave the surface down until the next one. */
+const RELAUNCH_ATTEMPTS = 3;
+
+interface StartState {
+	/** `State.StartedAt`, which changes on every start — including a `docker restart` no tick saw. */
+	since: string;
+	/** Zeroed once the surface answers, so a probe that merely times out later in the start never relaunches. */
+	attemptsLeft: number;
+	relaunching: Promise<void> | null;
+}
+
+/**
+ * Keyed by container rather than kept on a Monitor, so a monitor replaced mid-start (an inspect blip,
+ * an overlapping reconcile) doesn't take a start it has already relaunched for as a new one.
+ */
+const globalForStarts = globalThis as unknown as { __codebayStarts?: Map<string, StartState> };
+const starts: Map<string, StartState> = (globalForStarts.__codebayStarts ??= new Map());
 
 /** Named for what it measures — the served surface is ttyd in terminal mode, code-server in IDE. */
 export async function surfaceAccessible(port: number): Promise<boolean> {
@@ -91,15 +107,25 @@ export function nextProbeDelay(
 }
 
 /**
- * Only a container start this monitor hasn't seen yet may relaunch: a dead port right after one means
- * postStartCommand never re-ran, while a probe blip mid-run must not clear the agent-run marker.
+ * Runs beside the probe chain rather than inside it, so a wedged exec can't stall the monitor; a
+ * relaunch that ran spends the start's remaining tries, while one that never ran leaves them for later ticks.
  */
-export function relaunchDue(
-	lastStart: string | null,
-	since: string | null,
-	accessible: boolean
-): boolean {
-	return since !== lastStart && !accessible;
+function maybeRelaunch(row: InstanceRow, start: StartState): void {
+	if (start.relaunching || start.attemptsLeft <= 0) return;
+	start.attemptsLeft--;
+	start.relaunching = relaunchSurface(row)
+		.then(
+			(ran) => {
+				if (ran) start.attemptsLeft = 0;
+			},
+			() => undefined
+		)
+		.finally(() => (start.relaunching = null));
+}
+
+/** Resolves once every relaunch in flight has finished, so tests can count them without sleeping. */
+export async function relaunchesSettled(): Promise<void> {
+	await Promise.all([...starts.values()].map((s) => s.relaunching));
 }
 
 async function tick(row: InstanceRow, mon: Monitor): Promise<void> {
@@ -107,20 +133,23 @@ async function tick(row: InstanceRow, mon: Monitor): Promise<void> {
 	broadcastHealth(row.id, snapshot);
 	// Replaced or stopped while the probe was in flight — rescheduling would leak a second chain.
 	if (monitors.get(row.id) !== mon) return;
-	if (!snapshot.containerRunning) {
+	if (!snapshot.containerRunning || since === null) {
 		stopHealthMonitor(row.id);
 		return;
 	}
+	let start = starts.get(row.container_id!);
+	if (start?.since !== since) {
+		start = { since, attemptsLeft: RELAUNCH_ATTEMPTS, relaunching: null };
+		starts.set(row.container_id!, start);
+		// A restarted surface is as slow to come up as a fresh one, so it earns the fast cadence again.
+		mon.startedAt = Date.now();
+		mon.everAccessible = false;
+	}
 	mon.snapshot = snapshot;
 	mon.everAccessible ||= snapshot.codeServerAccessible;
-	const due = relaunchDue(mon.lastStart, since, snapshot.codeServerAccessible);
-	// Comparing starts rather than watching for a stop also catches a `docker restart` between ticks.
-	mon.lastStart = since;
-	if (due) {
-		await relaunchSurface(row).catch(() => undefined);
-		if (monitors.get(row.id) !== mon) return;
-		return tick(row, mon);
-	}
+	// A relaunch resets the folderOpen marker, so one for a busy surface would reopen the Claude terminal.
+	if (snapshot.codeServerAccessible) start.attemptsLeft = 0;
+	else maybeRelaunch(row, start);
 	const delay = nextProbeDelay(snapshot, mon.everAccessible, Date.now() - mon.startedAt);
 	mon.timer = setTimeout(() => void (mon.pending = tick(row, mon)), delay);
 }
@@ -134,7 +163,6 @@ function startHealthMonitor(row: InstanceRow): Monitor {
 		timer: setTimeout(() => undefined, 0),
 		startedAt: Date.now(),
 		everAccessible: false,
-		lastStart: null,
 		row,
 		pending: Promise.resolve()
 	};
@@ -176,6 +204,17 @@ export function syncHealthMonitors(rows: InstanceRow[]): void {
 	for (const id of [...monitors.keys()]) {
 		if (!running.has(id)) stopHealthMonitor(id);
 	}
+	// Kept across a stop, so a monitor restarted by a reconcile blip still knows the start; pruned only
+	// once no row names the container (deleted, or replaced by a rebuild).
+	const containers = new Set(rows.map((r) => r.container_id));
+	for (const id of [...starts.keys()]) {
+		if (!containers.has(id)) starts.delete(id);
+	}
+}
+
+/** For the proxy: whether something is already watching this instance for a start to relaunch after. */
+export function hasHealthMonitor(id: string): boolean {
+	return monitors.has(id);
 }
 
 export function currentHealthSnapshots(): { id: string; health: InstanceHealth }[] {
