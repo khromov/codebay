@@ -28,11 +28,11 @@ import { getOption, type InstanceMode } from './db.server.ts';
 import { claudePermissionFlags, type ClaudePermissionMode, type PortForward } from '../types.ts';
 
 /**
- * Any tag or digest of coder's code-server feature, whose entrypoint runs code-server in the
- * foreground and never returns — stalling every feature entrypoint after it, dockerd's included.
+ * Any tag, digest or casing of coder's code-server feature (the CLI lowercases ids), whose entrypoint
+ * runs code-server in the foreground and never returns — stalling every feature entrypoint after it.
  */
 const UPSTREAM_CODE_SERVER_FEATURE =
-	/^ghcr\.io\/coder\/devcontainer-features\/code-server(?:[:@]|$)/;
+	/^(?:ghcr\.io\/)?coder\/devcontainer-features\/code-server(?:[:@]|$)/i;
 
 /**
  * Installs the Claude Code CLI into the default image. Needs Node — supplied by NODE_FEATURE.
@@ -91,7 +91,9 @@ const CODE_SERVER_FEATURE_METADATA = {
 const CODE_SERVER_FEATURE_INSTALL =
 	'#!/bin/sh\n' +
 	'set -e\n' +
-	'if command -v code-server >/dev/null 2>&1; then echo "codebay-code-server: already installed"; exit 0; fi\n' +
+	// The installer takes these from the environment, so an image's own `ENV VERSION=…` would pick
+	// the release (the upstream feature masked it with an empty `version` option).
+	'unset VERSION OS ARCH DISTRO EDGE DRY_RUN TRACE RSH_ARGS OPTIONAL\n' +
 	'installer=$(mktemp)\n' +
 	'curl -fsSL https://code-server.dev/install.sh -o "$installer"\n' +
 	// Only the standalone-archive fallback reads --prefix, which otherwise lands in root's ~/.local.
@@ -834,7 +836,8 @@ function stripLegacyInjections(config: DevcontainerConfig): void {
 			if (
 				key.includes(TMUX_FEATURE_DIR) ||
 				key.includes(TTYD_FEATURE_DIR) ||
-				key.includes(CLAUDE_FEATURE_DIR)
+				key.includes(CLAUDE_FEATURE_DIR) ||
+				key.includes(CODE_SERVER_FEATURE_DIR)
 			) {
 				delete config.features[key];
 			}

@@ -555,6 +555,10 @@ describe('writeOverrideConfig code-server feature', () => {
 				'ghcr.io/coder/devcontainer-features/code-server:2': {},
 				'ghcr.io/coder/devcontainer-features/code-server@sha256:abc': {},
 				'ghcr.io/coder/devcontainer-features/code-server': {},
+				// The CLI lowercases ids, so this one builds (and blocks) just the same.
+				'GHCR.io/Coder/devcontainer-features/code-server:1': {},
+				// The deprecated GitHub-release shorthand.
+				'coder/devcontainer-features/code-server@v1': {},
 				'ghcr.io/coder/devcontainer-features/code-server-extras:1': {},
 				'ghcr.io/devcontainers/features/docker-in-docker:2': { moby: false }
 			}
@@ -660,11 +664,27 @@ describe('writeOverrideConfig code-server feature', () => {
 			expect(existsSync(join(dir, 'cache', 'code-server'))).toBe(false);
 		});
 
-		test('skips the download when the image already ships code-server', () => {
+		// The upstream feature always installed the latest release, upgrading an image's own copy.
+		test('still installs when the image already ships code-server', () => {
 			writeFileSync(join(bin, 'code-server'), '#!/bin/sh\n', { mode: 0o755 });
-			const res = runInstall({ INSTALLER: 'exit 1' });
+			const res = runInstall({ INSTALLER: 'exit 0' });
 			expect(res.exitCode).toBe(0);
-			expect(existsSync(curlLog)).toBe(false);
+			expect(readFileSync(curlLog, 'utf8')).toContain('https://code-server.dev/install.sh');
+		});
+
+		test("keeps the image's own env from steering the installer", () => {
+			const seen = join(dir, 'installer-env');
+			const installer = `printf '%s|%s|%s|%s' "$VERSION" "$ARCH" "$DISTRO" "$DRY_RUN" > "${seen}"; printf '#!/bin/sh\\n' > "${join(bin, 'code-server')}"; chmod +x "${join(bin, 'code-server')}"`;
+			symlinkSync(Bun.which('chmod')!, join(bin, 'chmod'));
+			const res = runInstall({
+				INSTALLER: installer,
+				VERSION: '2.4.1',
+				ARCH: 'bogus',
+				DISTRO: 'nope',
+				DRY_RUN: '1'
+			});
+			expect(res.exitCode).toBe(0);
+			expect(readFileSync(seen, 'utf8')).toBe('|||');
 		});
 
 		test('fails the build when the download fails', () => {
@@ -876,6 +896,22 @@ describe('writeOverrideConfig separate config file', () => {
 		// The legacy upstream feature must not come back with its blocking entrypoint.
 		expect(merged.features['ghcr.io/coder/devcontainer-features/code-server:1']).toBeUndefined();
 		expect(merged.features['./codebay-code-server']).toEqual({});
+	});
+
+	test('strips a committed codebay-code-server entry, which terminal mode never stages', async () => {
+		mkdirSync(join(dir, '.devcontainer'), { recursive: true });
+		writeFileSync(
+			join(dir, '.devcontainer', 'devcontainer.json'),
+			JSON.stringify({
+				image: 'ships/own:1',
+				features: { './codebay-tmux': {}, './codebay-code-server': {} }
+			})
+		);
+		await writeOverrideConfig(dir, 8001, [], undefined, 'terminal');
+		const merged = JSON.parse(
+			readFileSync(join(dir, '.devcontainer', 'codebay.devcontainer.json'), 'utf8')
+		);
+		expect(merged.features['./codebay-code-server']).toBeUndefined();
 	});
 
 	test('a legacy canonical whose postStartCommand is only the launcher loses it entirely', async () => {
