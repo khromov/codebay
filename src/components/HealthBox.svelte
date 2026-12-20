@@ -41,7 +41,8 @@
 				key: 'surface',
 				label: FIXED_CHECKS[1],
 				...v(health.codeServerAccessible),
-				...(health.surfaceGaveUp ? { value: 'Crash loop' } : {})
+				// A stopped instance keeps its last snapshot, and a restart is exactly what clears this.
+				...(active && health.surfaceGaveUp ? { value: 'Crash loop' } : {})
 			},
 			...health.injections.map((i) => ({ key: i.id, label: i.label, ...v(i.ok) }))
 		];
