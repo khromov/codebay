@@ -146,6 +146,40 @@ describe('relaunchDecision', () => {
 		expect(start.crashRelaunches).toBe(0);
 	});
 
+	// Review: a single failed probe used to restart the uptime clock, so stray blips kept the budget spent.
+	test('stray blips between crashes still let ten minutes of uptime refill the budget', () => {
+		const start = answered();
+		for (const t of [5, 10, 15]) relaunchDecision(start, false, t * S);
+		expect(start.crashRelaunches).toBe(1);
+		relaunchDecision(start, true, 20 * S);
+		for (let t = 25; t <= 700; t += 5) relaunchDecision(start, t % 120 !== 0, t * S);
+		expect(start.crashRelaunches).toBe(0);
+	});
+
+	// Review: a clock stepped back an hour mid-outage delayed the relaunch by that hour.
+	test('a clock stepped backwards does not stretch the wait', () => {
+		const start = answered();
+		relaunchDecision(start, false, 3600 * S);
+		relaunchDecision(start, false, 3605 * S);
+		expect(relaunchDecision(start, false, 5 * S)).toBeNull();
+		expect(relaunchDecision(start, false, 10 * S)).toBeNull();
+		expect(relaunchDecision(start, false, 15 * S)).toBe('crash');
+	});
+
+	// Review: with 1 s probes the give-up came 3 s after the last relaunch, before a slow surface could bind.
+	test('gives up only after the last relaunch has had 10 s, and announces it once per budget', () => {
+		const start = answered();
+		start.crashRelaunches = CRASH_BACKOFF_MS.length;
+		for (let t = 1; t < 10; t++) expect(relaunchDecision(start, false, t * S)).toBeNull();
+		expect(relaunchDecision(start, false, 11 * S)).toBe('gave-up');
+		expect(gaveUp(start)).toBe(true);
+		// Flapping after the cap: the notice follows the surface, the announcement doesn't repeat.
+		relaunchDecision(start, true, 12 * S);
+		expect(gaveUp(start)).toBe(false);
+		for (let t = 13; t <= 60; t++) expect(relaunchDecision(start, false, t * S)).toBeNull();
+		expect(gaveUp(start)).toBe(true);
+	});
+
 	test('nothing is decided, or counted, while a relaunch is in flight', () => {
 		const start = answered();
 		start.relaunching = new Promise(() => undefined);
@@ -461,6 +495,45 @@ describe('relaunching a dead surface', () => {
 		await starting;
 		await step(r.id);
 		expect(relaunches()).toBe(1);
+	});
+
+	// Review: a surface that boot found already up, then lost before the monitor's first probe, was stranded.
+	test('a surface found answering by the start relaunch is treated as crashed when it later dies', async () => {
+		const relaunches = fakeContainer({ startedAt: '2026-01-01T00:00:00Z' });
+		setSystemTime(new Date(Date.UTC(2026, 0, 1)));
+		stubSurface(true);
+		const r = (row = instanceRow());
+		insertInstance(r);
+		await relaunchForStart(r);
+		stubSurface(false);
+		syncHealthMonitors([r]);
+		for (const t of [0, 5, 10]) await stepAt(r.id, t);
+		expect(relaunches()).toBe(1);
+	});
+
+	// Review: a second start on a running sandbox decremented past zero and launched again.
+	test('a second start relaunch for the same start is a no-op', async () => {
+		const relaunches = fakeContainer({ startedAt: '2026-01-01T00:00:00Z' });
+		stubSurface(false);
+		const r = (row = instanceRow());
+		insertInstance(r);
+		await relaunchForStart(r);
+		await relaunchForStart(r);
+		expect(relaunches()).toBe(1);
+	});
+
+	// Review: a hung surface lost its folderOpen marker though its terminals were still alive.
+	test("a crash relaunch leaves a hung surface's folderOpen marker alone", async () => {
+		const scripts: string[] = [];
+		fakeContainer({ startedAt: '2026-01-01T00:00:00Z' }, scripts);
+		setSystemTime(new Date(Date.UTC(2026, 0, 1)));
+		const r = await monitor(true);
+		stubSurface(false);
+		for (const t of [5, 10, 15]) await stepAt(r.id, t);
+		const launch = scripts.find((s) => s.includes('code-server --bind-addr'))!;
+		const held = launch.indexOf('(exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null; then');
+		expect(held).toBeGreaterThan(-1);
+		expect(launch.indexOf('rm -f "$HOME/.codebay-terminal-launched"')).toBeGreaterThan(held);
 	});
 
 	test('probes while a crash relaunch is in flight never stack a second one', async () => {

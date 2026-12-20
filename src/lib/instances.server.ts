@@ -911,27 +911,40 @@ function quote(value: string): string {
 /** Long enough for the blocking extension-install option, which runs inside the launcher. */
 const RELAUNCH_TIMEOUT_MS = 10 * 60_000;
 
+/** Printed by a crash relaunch that found the surface hung rather than gone. */
+const PORT_HELD = 'codebay-port-held';
+
 /**
  * A plain `docker start` never re-runs `postStartCommand` and neither surface has an entrypoint of
- * its own, so this is what brings either back. Resolves false only when the launcher never ran, so
- * a caller knows a retry can't start a second copy beside one still installing.
+ * its own, so this is what brings either back. `failed` means the launcher never ran, so a caller
+ * knows a retry can't start a second copy beside one still installing.
  */
 export async function relaunchSurface(
 	row: InstanceRow,
 	opts: { onlyIfDown?: boolean } = {}
-): Promise<boolean> {
-	if (!row.container_id) return true;
-	const down = !(await surfaceAccessible(row.host_port));
-	if (opts.onlyIfDown && !down) return true;
+): Promise<'up' | 'ran' | 'failed'> {
+	if (!row.container_id) return 'failed';
+	const up = await surfaceAccessible(row.host_port);
+	if (opts.onlyIfDown && up) return 'up';
 
 	// No run survives a container restart, but its marker does when the container was stopped out
 	// from under it — left in place, every launcher would keep opening a plain shell instead of Claude.
 	const steps: string[] = [CLEAR_STALE_RUN_MARKER];
 	// The folderOpen task's run-once gate is meant to span one container run, but the marker file
 	// outlives it — left in place, a restarted IDE container never reopens the Claude terminal.
-	if (row.mode !== 'terminal') steps.push(`rm -f "$HOME/${TERMINAL_LAUNCHED_MARKER}"`);
-	// Only launch a surface that is actually down, so a healthy one never gets a second daemon.
-	if (down) steps.push(launchCommandFor(row.mode));
+	const marker = row.mode === 'terminal' ? [] : [`rm -f "$HOME/${TERMINAL_LAUNCHED_MARKER}"`];
+	if (opts.onlyIfDown) {
+		// A hung surface still holds its port and its terminals are alive, so it keeps its marker too.
+		const port = row.mode === 'terminal' ? TTYD_PORT : CODE_SERVER_PORT;
+		const relaunch = [...marker, launchCommandFor(row.mode)].join('; ');
+		steps.push(
+			`if (exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null; then echo ${PORT_HELD}; else ${relaunch}; fi`
+		);
+	} else {
+		steps.push(...marker);
+		// Only launch a surface that is actually down, so a healthy one never gets a second daemon.
+		if (!up) steps.push(launchCommandFor(row.mode));
+	}
 
 	// Both launchers resolve paths off `$PWD`, which under postStartCommand is the workspace
 	// folder; an exec only inherits the image's WorkingDir, so re-establish it explicitly.
@@ -940,12 +953,19 @@ export async function relaunchSurface(
 		: '';
 	const res = await execInContainer(
 		{ containerId: row.container_id, remoteUser: row.remote_user },
-		{ script: cd + steps.join('; '), timeoutMs: RELAUNCH_TIMEOUT_MS }
+		{ script: cd + steps.join('; '), timeoutMs: RELAUNCH_TIMEOUT_MS, capture: opts.onlyIfDown }
 	);
 	if (!res.ok) {
 		appendLog(row.id, `⚠ Could not relaunch ${surfaceLabel(row.mode)}: ${res.error}\n`);
 	}
-	return res.ok || res.timedOut === true;
+	if (res.stdout.includes(PORT_HELD)) {
+		appendLog(
+			row.id,
+			`⚠ ${surfaceLabel(row.mode)} isn't answering but still holds its port, so it was left running\n`
+		);
+	}
+	if (up) return 'up';
+	return res.ok || res.timedOut === true ? 'ran' : 'failed';
 }
 
 export async function startInstance(id: string): Promise<InstanceRow> {

@@ -13,6 +13,8 @@ interface Monitor {
 	timer: ReturnType<typeof setTimeout>;
 	startedAt: number;
 	everAccessible: boolean;
+	/** The start this monitor last probed, so it earns the fast cadence again whoever created that start's state. */
+	since: string | null;
 	row: InstanceRow;
 	/** The probe in flight, so `probeNow` never runs a second one beside it. */
 	pending: Promise<void>;
@@ -48,6 +50,8 @@ export interface StartState {
 	/** When the surface last started answering, or null while it is down. */
 	upSince: number | null;
 	crashRelaunches: number;
+	/** The budget is spent and the give-up was announced; cleared only when the budget refills. */
+	exhausted: boolean;
 	relaunching: Promise<void> | null;
 }
 
@@ -60,6 +64,7 @@ export function newStartState(since: string): StartState {
 		downSince: 0,
 		upSince: null,
 		crashRelaunches: 0,
+		exhausted: false,
 		relaunching: null
 	};
 }
@@ -73,15 +78,20 @@ export function relaunchDecision(
 	accessible: boolean,
 	now: number
 ): 'boot' | 'crash' | 'gave-up' | null {
+	// A clock stepped backwards would otherwise stretch the next wait by the size of the step.
+	start.downSince = Math.min(start.downSince, now);
+	if (start.upSince !== null) start.upSince = Math.min(start.upSince, now);
 	if (accessible) {
 		start.answered = true;
 		start.bootTriesLeft = 0;
 		start.failures = 0;
 		start.upSince ??= now;
-		if (now - start.upSince >= CRASH_STABLE_MS) start.crashRelaunches = 0;
+		if (now - start.upSince >= CRASH_STABLE_MS) {
+			start.crashRelaunches = 0;
+			start.exhausted = false;
+		}
 		return null;
 	}
-	start.upSince = null;
 	// The surface a relaunch in flight is starting can't be judged yet.
 	if (start.relaunching) return null;
 	if (!start.answered) {
@@ -90,9 +100,17 @@ export function relaunchDecision(
 		return 'boot';
 	}
 	if (start.failures++ === 0) start.downSince = now;
-	const wait = CRASH_BACKOFF_MS[start.crashRelaunches];
-	if (wait === undefined) return start.failures === CRASH_FAILURES ? 'gave-up' : null;
-	if (start.failures < CRASH_FAILURES || now - start.downSince < wait) return null;
+	if (start.failures < CRASH_FAILURES) return null;
+	// Only a real outage restarts the uptime that refills the budget, so stray blips can't hold it off.
+	start.upSince = null;
+	// Giving up waits out the first backoff too, so a slow last relaunch isn't declared dead early.
+	const wait = CRASH_BACKOFF_MS[start.crashRelaunches] ?? CRASH_BACKOFF_MS[0]!;
+	if (now - start.downSince < wait) return null;
+	if (start.crashRelaunches >= CRASH_BACKOFF_MS.length) {
+		if (start.exhausted) return null;
+		start.exhausted = true;
+		return 'gave-up';
+	}
 	start.crashRelaunches++;
 	start.failures = 0;
 	return 'crash';
@@ -100,7 +118,7 @@ export function relaunchDecision(
 
 /** True once a start's crash relaunches are spent and the last one didn't bring the surface back. */
 export function gaveUp(start: StartState): boolean {
-	return start.crashRelaunches >= CRASH_BACKOFF_MS.length && start.failures >= CRASH_FAILURES;
+	return start.exhausted && start.failures >= CRASH_FAILURES;
 }
 
 /**
@@ -176,16 +194,11 @@ export function nextProbeDelay(
 	return waitingForFirstResponse && elapsedMs < FAST_WINDOW_MS ? FAST_REFRESH_MS : REFRESH_MS;
 }
 
-/** The start's state, created on first sight — which also earns a fresh surface the fast cadence. */
-function startFor(containerId: string, since: string, mon?: Monitor): StartState {
+function startFor(containerId: string, since: string): StartState {
 	let start = starts.get(containerId);
 	if (start?.since !== since) {
 		start = newStartState(since);
 		starts.set(containerId, start);
-		if (mon) {
-			mon.startedAt = Date.now();
-			mon.everAccessible = false;
-		}
 	}
 	return start;
 }
@@ -204,8 +217,10 @@ function relaunch(row: InstanceRow, start: StartState, kind: 'boot' | 'crash'): 
 	}
 	start.relaunching = relaunchSurface(row, { onlyIfDown: kind === 'crash' })
 		.then(
-			(ran) => {
-				if (kind === 'boot' && ran) start.bootTriesLeft = 0;
+			(result) => {
+				// Found answering (postStart got there first), so a later outage is a crash, not a slow boot.
+				if (result === 'up') start.answered = true;
+				if (kind === 'boot' && result !== 'failed') start.bootTriesLeft = 0;
 			},
 			() => undefined
 		)
@@ -222,6 +237,8 @@ export async function relaunchForStart(row: InstanceRow): Promise<void> {
 	if (since === null) return void (await relaunchSurface(row));
 	const start = startFor(row.container_id!, since);
 	if (start.relaunching) return start.relaunching;
+	// Already relaunched for this start (a second start on a running sandbox), so the monitor owns it now.
+	if (start.answered || start.bootTriesLeft < BOOT_TRIES) return;
 	start.bootTriesLeft--;
 	await relaunch(row, start, 'boot');
 }
@@ -233,6 +250,9 @@ export async function relaunchesSettled(): Promise<void> {
 
 async function tick(row: InstanceRow, mon: Monitor): Promise<void> {
 	const { health: snapshot, since } = await check(row);
+	// Every broadcast carries the flag, or a stale tick's would clear the UI's crash-loop notice.
+	const known = since === null ? undefined : starts.get(row.container_id!);
+	if (known?.since === since) snapshot.surfaceGaveUp = gaveUp(known);
 	// Replaced or stopped while the probe was in flight — rescheduling would leak a second chain.
 	if (monitors.get(row.id) !== mon) return void broadcastHealth(row.id, snapshot);
 	if (!snapshot.containerRunning || since === null) {
@@ -240,7 +260,13 @@ async function tick(row: InstanceRow, mon: Monitor): Promise<void> {
 		stopHealthMonitor(row.id);
 		return;
 	}
-	const start = startFor(row.container_id!, since, mon);
+	if (mon.since !== since) {
+		mon.since = since;
+		// A restarted surface is as slow to come up as a fresh one, so it earns the fast cadence again.
+		mon.startedAt = Date.now();
+		mon.everAccessible = false;
+	}
+	const start = startFor(row.container_id!, since);
 	const decision = relaunchDecision(start, snapshot.codeServerAccessible, Date.now());
 	if (decision === 'boot' || decision === 'crash') void relaunch(row, start, decision);
 	if (decision === 'gave-up') {
@@ -266,6 +292,7 @@ function startHealthMonitor(row: InstanceRow): Monitor {
 		timer: setTimeout(() => undefined, 0),
 		startedAt: Date.now(),
 		everAccessible: false,
+		since: null,
 		row,
 		pending: Promise.resolve()
 	};
