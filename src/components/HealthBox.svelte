@@ -37,7 +37,12 @@
 		const v = (ok: boolean) => ({ ok, value: ok ? 'OK' : '—' });
 		return [
 			{ key: 'container', label: FIXED_CHECKS[0], ...v(health.containerRunning) },
-			{ key: 'surface', label: FIXED_CHECKS[1], ...v(health.codeServerAccessible) },
+			{
+				key: 'surface',
+				label: FIXED_CHECKS[1],
+				...v(health.codeServerAccessible),
+				...(health.surfaceGaveUp ? { value: 'Crash loop' } : {})
+			},
 			...health.injections.map((i) => ({ key: i.id, label: i.label, ...v(i.ok) }))
 		];
 	});

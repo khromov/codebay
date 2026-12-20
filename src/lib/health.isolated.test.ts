@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, setSystemTime, test } from 'bun:test';
 import { PassThrough } from 'node:stream';
 import {
 	deleteInstanceRow,
@@ -8,15 +8,21 @@ import {
 	type InstanceRow
 } from './db.server.ts';
 import {
+	CRASH_BACKOFF_MS,
 	currentHealthSnapshots,
+	gaveUp,
+	newStartState,
 	nextProbeDelay,
 	probeNow,
+	relaunchDecision,
 	relaunchesSettled,
+	relaunchForStart,
 	stopHealthMonitor,
 	surfaceAccessible,
 	syncHealthMonitors
 } from './health.server.ts';
 import { listInstances } from './instances.server.ts';
+import { CLEAR_STALE_RUN_MARKER } from './agent-runs.server.ts';
 import { stopLogCapture } from './log-capture.server.ts';
 import type { InstanceHealth } from '../types.ts';
 
@@ -76,6 +82,78 @@ describe('surfaceAccessible', () => {
 	});
 });
 
+describe('relaunchDecision', () => {
+	const S = 1000;
+
+	/** A start whose surface has answered, as every crash begins. */
+	function answered() {
+		const start = newStartState('start-1');
+		expect(relaunchDecision(start, true, 0)).toBeNull();
+		return start;
+	}
+
+	test('relaunches a surface that never answered, up to three tries, never as a crash', () => {
+		const start = newStartState('start-1');
+		expect(relaunchDecision(start, false, 0)).toBe('boot');
+		expect(relaunchDecision(start, false, 5 * S)).toBe('boot');
+		expect(relaunchDecision(start, false, 10 * S)).toBe('boot');
+		expect(relaunchDecision(start, false, 600 * S)).toBeNull();
+	});
+
+	test('a probe blip, or three failures inside 10 s, never relaunches', () => {
+		const start = answered();
+		expect(relaunchDecision(start, false, 5 * S)).toBeNull();
+		expect(relaunchDecision(start, true, 10 * S)).toBeNull();
+		// Three in a row, but only 2 s apart.
+		expect(relaunchDecision(start, false, 11 * S)).toBeNull();
+		expect(relaunchDecision(start, false, 12 * S)).toBeNull();
+		expect(relaunchDecision(start, false, 13 * S)).toBeNull();
+		// The same outage, once it has lasted 10 s.
+		expect(relaunchDecision(start, false, 21 * S)).toBe('crash');
+	});
+
+	test('backs off 10 s, 30 s and 2 min, then gives up exactly once', () => {
+		const start = answered();
+		const crashes: number[] = [];
+		let gaveUpAt: number | null = null;
+		// A surface that never comes back, probed every 5 s for 10 minutes.
+		for (let t = 5 * S; t <= 600 * S; t += 5 * S) {
+			const d = relaunchDecision(start, false, t);
+			if (d === 'crash') crashes.push(t / S);
+			if (d === 'gave-up') {
+				expect(gaveUpAt).toBeNull();
+				gaveUpAt = t / S;
+			}
+		}
+		// Each wait counts from the first failure after the previous relaunch, one probe later.
+		expect(crashes).toEqual([15, 50, 175]);
+		expect(gaveUpAt).toBe(190);
+		expect(gaveUp(start)).toBe(true);
+		expect(CRASH_BACKOFF_MS).toHaveLength(3);
+	});
+
+	test('a recovery keeps the backoff step, and ten minutes up resets it', () => {
+		const start = answered();
+		for (const t of [5, 10, 15]) relaunchDecision(start, false, t * S);
+		expect(start.crashRelaunches).toBe(1);
+		// Back up, then down again: the next relaunch waits 30 s, not 10 s.
+		relaunchDecision(start, true, 20 * S);
+		for (const t of [25, 30, 35, 40, 45]) expect(relaunchDecision(start, false, t * S)).toBeNull();
+		expect(relaunchDecision(start, false, 55 * S)).toBe('crash');
+		// Ten minutes of answering refills the budget.
+		relaunchDecision(start, true, 60 * S);
+		relaunchDecision(start, true, 660 * S);
+		expect(start.crashRelaunches).toBe(0);
+	});
+
+	test('nothing is decided, or counted, while a relaunch is in flight', () => {
+		const start = answered();
+		start.relaunching = new Promise(() => undefined);
+		for (const t of [5, 10, 15, 20]) expect(relaunchDecision(start, false, t * S)).toBeNull();
+		expect(start.failures).toBe(0);
+	});
+});
+
 describe('relaunching a dead surface', () => {
 	const g = globalThis as unknown as { __codebayDocker?: Promise<unknown> };
 	const realFetch = globalThis.fetch;
@@ -83,6 +161,7 @@ describe('relaunching a dead surface', () => {
 	let release: (() => void) | undefined;
 
 	afterEach(() => {
+		setSystemTime();
 		release?.();
 		release = undefined;
 		if (row) {
@@ -111,9 +190,8 @@ describe('relaunching a dead surface', () => {
 	 * `startedAt` is read on every inspect, so a test can restart the container between ticks. Every
 	 * other id reads as stopped, so rows left in the shared DB, earlier tests' included, never get a monitor.
 	 */
-	function fakeContainer(state: FakeState) {
+	function fakeContainer(state: FakeState, scripts: string[] = []) {
 		containerId = `health-relaunch-${crypto.randomUUID()}`;
-		const scripts: string[] = [];
 		const container = {
 			inspect: async () => {
 				if (state.inspectBlip) {
@@ -294,6 +372,110 @@ describe('relaunching a dead surface', () => {
 		} finally {
 			deleteInstanceRow(gatedRow.id);
 		}
+	});
+
+	/** Steps the monitor once at wall-clock second `t`. */
+	async function stepAt(id: string, t: number): Promise<void> {
+		setSystemTime(new Date(Date.UTC(2026, 0, 1) + t * 1000));
+		await step(id);
+	}
+
+	const snapshotOf = (id: string) => currentHealthSnapshots().find((s) => s.id === id)?.health;
+
+	test('relaunches a surface that crashed within a start, once the outage outlasts a blip', async () => {
+		const relaunches = fakeContainer({ startedAt: '2026-01-01T00:00:00Z' });
+		setSystemTime(new Date(Date.UTC(2026, 0, 1)));
+		const r = await monitor(true);
+		stubSurface(false);
+		await stepAt(r.id, 5);
+		await stepAt(r.id, 10);
+		expect(relaunches()).toBe(0);
+		await stepAt(r.id, 15);
+		expect(relaunches()).toBe(1);
+	});
+
+	test('a crash-looping surface backs off, stops after three, and health says so', async () => {
+		const relaunches = fakeContainer({ startedAt: '2026-01-01T00:00:00Z' });
+		setSystemTime(new Date(Date.UTC(2026, 0, 1)));
+		const r = await monitor(true);
+		stubSurface(false);
+		const at: number[] = [];
+		for (let t = 5; t <= 900; t += 5) {
+			const before = relaunches();
+			await stepAt(r.id, t);
+			if (relaunches() > before) at.push(t);
+		}
+		expect(at).toEqual([15, 50, 175]);
+		expect(snapshotOf(r.id)?.surfaceGaveUp).toBe(true);
+		expect(snapshotOf(r.id)?.codeServerAccessible).toBe(false);
+	});
+
+	test('a new container start resets the backoff', async () => {
+		const state: FakeState = { startedAt: '2026-01-01T00:00:00Z' };
+		const relaunches = fakeContainer(state);
+		setSystemTime(new Date(Date.UTC(2026, 0, 1)));
+		const r = await monitor(true);
+		stubSurface(false);
+		for (let t = 5; t <= 300; t += 5) await stepAt(r.id, t);
+		expect(relaunches()).toBe(3);
+		expect(snapshotOf(r.id)?.surfaceGaveUp).toBe(true);
+
+		state.startedAt = '2026-01-01T00:05:00Z';
+		await stepAt(r.id, 305);
+		// A fresh start: its boot try, and no stale "gave up".
+		expect(relaunches()).toBe(4);
+		expect(snapshotOf(r.id)?.surfaceGaveUp).toBe(false);
+		stubSurface(true);
+		await stepAt(r.id, 310);
+		stubSurface(false);
+		for (const t of [315, 320, 325]) await stepAt(r.id, t);
+		expect(relaunches()).toBe(5);
+	});
+
+	// The crash path reuses relaunchSurface, whose marker step checks for a live run first.
+	test('a crash relaunch only clears the agent-run marker through the live-run check', async () => {
+		const scripts: string[] = [];
+		const relaunches = fakeContainer({ startedAt: '2026-01-01T00:00:00Z' }, scripts);
+		setSystemTime(new Date(Date.UTC(2026, 0, 1)));
+		const r = await monitor(true);
+		stubSurface(false);
+		for (const t of [5, 10, 15]) await stepAt(r.id, t);
+		expect(relaunches()).toBe(1);
+		const launch = scripts.find((s) => s.includes('code-server --bind-addr'))!;
+		expect(launch).toContain(CLEAR_STALE_RUN_MARKER);
+		expect(launch).not.toMatch(/; rm -f "\$HOME\/\.codebay-agent-active"/);
+	});
+
+	test("startInstance's relaunch and the monitor's first look at that start launch once", async () => {
+		const state: FakeState = { startedAt: '2026-01-01T00:00:00Z', exec: 'wedge' };
+		const relaunches = fakeContainer(state);
+		stubSurface(false);
+		const r = (row = instanceRow());
+		insertInstance(r);
+		const starting = relaunchForStart(r);
+		while (relaunches() === 0) await Bun.sleep(1);
+		// The monitor probes while that launch is still in flight, then after it finished.
+		syncHealthMonitors([r]);
+		await probeNow(r.id);
+		release!();
+		await starting;
+		await step(r.id);
+		expect(relaunches()).toBe(1);
+	});
+
+	test('probes while a crash relaunch is in flight never stack a second one', async () => {
+		const state: FakeState = { startedAt: '2026-01-01T00:00:00Z' };
+		const relaunches = fakeContainer(state);
+		setSystemTime(new Date(Date.UTC(2026, 0, 1)));
+		const r = await monitor(true);
+		stubSurface(false);
+		state.exec = 'wedge';
+		for (let t = 5; t <= 400; t += 5) {
+			setSystemTime(new Date(Date.UTC(2026, 0, 1) + t * 1000));
+			await probeNow(r.id);
+			if (t === 15) while (relaunches() === 0) await Bun.sleep(1);
+		}
+		expect(relaunches()).toBe(1);
 	});
 
 	test('a reconcile that read the rows before an instance turned running keeps its monitor', async () => {

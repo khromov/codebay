@@ -1,6 +1,6 @@
 import { type InstanceRow } from './db.server.ts';
 import { publishedContainerPorts, runningSince } from './docker.server.ts';
-import { broadcastHealth, relaunchSurface } from './instances.server.ts';
+import { appendLog, broadcastHealth, relaunchSurface, surfaceLabel } from './instances.server.ts';
 import { resolveInjections } from './injections.server.ts';
 import type { InstanceHealth } from '../types.ts';
 
@@ -23,14 +23,84 @@ const globalForHealth = globalThis as unknown as { __codebayHealth?: Map<string,
 const monitors: Map<string, Monitor> = (globalForHealth.__codebayHealth ??= new Map());
 
 /** Tries per container start, so a transient exec failure doesn't leave the surface down until the next one. */
-const RELAUNCH_ATTEMPTS = 3;
+const BOOT_TRIES = 3;
 
-interface StartState {
+/** Failed probes in a row before a surface that has answered counts as crashed, so one blip never relaunches. */
+const CRASH_FAILURES = 3;
+
+/** How long a crashed surface must stay down before each relaunch in one start; its length is the cap. */
+export const CRASH_BACKOFF_MS = [10_000, 30_000, 120_000];
+
+/** Up this long and the backoff starts over, so a crash a week apart isn't held against the next one. */
+const CRASH_STABLE_MS = 10 * 60_000;
+
+export interface StartState {
 	/** `State.StartedAt`, which changes on every start — including a `docker restart` no tick saw. */
 	since: string;
-	/** Zeroed once the surface answers, so a probe that merely times out later in the start never relaunches. */
-	attemptsLeft: number;
+	/** Launcher tries before the surface first answers; one that ran spends the rest. */
+	bootTriesLeft: number;
+	/** Once the surface has answered, an outage is a crash rather than a slow boot. */
+	answered: boolean;
+	/** Failed probes in a row since the surface last answered or was last relaunched for a crash. */
+	failures: number;
+	/** When that run of failures began. */
+	downSince: number;
+	/** When the surface last started answering, or null while it is down. */
+	upSince: number | null;
+	crashRelaunches: number;
 	relaunching: Promise<void> | null;
+}
+
+export function newStartState(since: string): StartState {
+	return {
+		since,
+		bootTriesLeft: BOOT_TRIES,
+		answered: false,
+		failures: 0,
+		downSince: 0,
+		upSince: null,
+		crashRelaunches: 0,
+		relaunching: null
+	};
+}
+
+/**
+ * Folds one probe into a start's state and says what to do about it; kept free of I/O so the
+ * thresholds can be tested on their own. `gave-up` is returned once, when the last relaunch fails too.
+ */
+export function relaunchDecision(
+	start: StartState,
+	accessible: boolean,
+	now: number
+): 'boot' | 'crash' | 'gave-up' | null {
+	if (accessible) {
+		start.answered = true;
+		start.bootTriesLeft = 0;
+		start.failures = 0;
+		start.upSince ??= now;
+		if (now - start.upSince >= CRASH_STABLE_MS) start.crashRelaunches = 0;
+		return null;
+	}
+	start.upSince = null;
+	// The surface a relaunch in flight is starting can't be judged yet.
+	if (start.relaunching) return null;
+	if (!start.answered) {
+		if (start.bootTriesLeft <= 0) return null;
+		start.bootTriesLeft--;
+		return 'boot';
+	}
+	if (start.failures++ === 0) start.downSince = now;
+	const wait = CRASH_BACKOFF_MS[start.crashRelaunches];
+	if (wait === undefined) return start.failures === CRASH_FAILURES ? 'gave-up' : null;
+	if (start.failures < CRASH_FAILURES || now - start.downSince < wait) return null;
+	start.crashRelaunches++;
+	start.failures = 0;
+	return 'crash';
+}
+
+/** True once a start's crash relaunches are spent and the last one didn't bring the surface back. */
+export function gaveUp(start: StartState): boolean {
+	return start.crashRelaunches >= CRASH_BACKOFF_MS.length && start.failures >= CRASH_FAILURES;
 }
 
 /**
@@ -106,21 +176,54 @@ export function nextProbeDelay(
 	return waitingForFirstResponse && elapsedMs < FAST_WINDOW_MS ? FAST_REFRESH_MS : REFRESH_MS;
 }
 
+/** The start's state, created on first sight — which also earns a fresh surface the fast cadence. */
+function startFor(containerId: string, since: string, mon?: Monitor): StartState {
+	let start = starts.get(containerId);
+	if (start?.since !== since) {
+		start = newStartState(since);
+		starts.set(containerId, start);
+		if (mon) {
+			mon.startedAt = Date.now();
+			mon.everAccessible = false;
+		}
+	}
+	return start;
+}
+
 /**
- * Runs beside the probe chain rather than inside it, so a wedged exec can't stall the monitor; a
- * relaunch that ran spends the start's remaining tries, while one that never ran leaves them for later ticks.
+ * Runs beside the probe chain rather than inside it, so a wedged exec can't stall the monitor. A boot
+ * relaunch that never ran keeps the start's remaining tries; a crash relaunch only acts on a surface
+ * that is still down, so one that recovered on its own keeps its markers.
  */
-function maybeRelaunch(row: InstanceRow, start: StartState): void {
-	if (start.relaunching || start.attemptsLeft <= 0) return;
-	start.attemptsLeft--;
-	start.relaunching = relaunchSurface(row)
+function relaunch(row: InstanceRow, start: StartState, kind: 'boot' | 'crash'): Promise<void> {
+	if (kind === 'crash') {
+		appendLog(
+			row.id,
+			`⚠ ${surfaceLabel(row.mode)} stopped answering; relaunching it (${start.crashRelaunches}/${CRASH_BACKOFF_MS.length})\n`
+		);
+	}
+	start.relaunching = relaunchSurface(row, { onlyIfDown: kind === 'crash' })
 		.then(
 			(ran) => {
-				if (ran) start.attemptsLeft = 0;
+				if (kind === 'boot' && ran) start.bootTriesLeft = 0;
 			},
 			() => undefined
 		)
 		.finally(() => (start.relaunching = null));
+	return start.relaunching;
+}
+
+/**
+ * For boot and `startInstance`, which relaunch a fresh start themselves: going through the start's
+ * state means the monitor's first look at that start doesn't launch a second copy beside theirs.
+ */
+export async function relaunchForStart(row: InstanceRow): Promise<void> {
+	const since = row.container_id ? await runningSince(row.container_id) : null;
+	if (since === null) return void (await relaunchSurface(row));
+	const start = startFor(row.container_id!, since);
+	if (start.relaunching) return start.relaunching;
+	start.bootTriesLeft--;
+	await relaunch(row, start, 'boot');
 }
 
 /** Resolves once every relaunch in flight has finished, so tests can count them without sleeping. */
@@ -130,26 +233,26 @@ export async function relaunchesSettled(): Promise<void> {
 
 async function tick(row: InstanceRow, mon: Monitor): Promise<void> {
 	const { health: snapshot, since } = await check(row);
-	broadcastHealth(row.id, snapshot);
 	// Replaced or stopped while the probe was in flight — rescheduling would leak a second chain.
-	if (monitors.get(row.id) !== mon) return;
+	if (monitors.get(row.id) !== mon) return void broadcastHealth(row.id, snapshot);
 	if (!snapshot.containerRunning || since === null) {
+		broadcastHealth(row.id, snapshot);
 		stopHealthMonitor(row.id);
 		return;
 	}
-	let start = starts.get(row.container_id!);
-	if (start?.since !== since) {
-		start = { since, attemptsLeft: RELAUNCH_ATTEMPTS, relaunching: null };
-		starts.set(row.container_id!, start);
-		// A restarted surface is as slow to come up as a fresh one, so it earns the fast cadence again.
-		mon.startedAt = Date.now();
-		mon.everAccessible = false;
+	const start = startFor(row.container_id!, since, mon);
+	const decision = relaunchDecision(start, snapshot.codeServerAccessible, Date.now());
+	if (decision === 'boot' || decision === 'crash') void relaunch(row, start, decision);
+	if (decision === 'gave-up') {
+		appendLog(
+			row.id,
+			`⚠ ${surfaceLabel(row.mode)} keeps stopping, so Codebay stopped relaunching it. Restart the sandbox to try again.\n`
+		);
 	}
+	snapshot.surfaceGaveUp = gaveUp(start);
+	broadcastHealth(row.id, snapshot);
 	mon.snapshot = snapshot;
 	mon.everAccessible ||= snapshot.codeServerAccessible;
-	// A relaunch resets the folderOpen marker, so one for a busy surface would reopen the Claude terminal.
-	if (snapshot.codeServerAccessible) start.attemptsLeft = 0;
-	else maybeRelaunch(row, start);
 	const delay = nextProbeDelay(snapshot, mon.everAccessible, Date.now() - mon.startedAt);
 	mon.timer = setTimeout(() => void (mon.pending = tick(row, mon)), delay);
 }

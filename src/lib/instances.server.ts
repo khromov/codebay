@@ -70,6 +70,7 @@ import {
 } from '../container-injections/custom-env-vars.ts';
 import {
 	currentHealthSnapshots,
+	relaunchForStart,
 	stopHealthMonitor,
 	surfaceAccessible,
 	syncHealthMonitors
@@ -175,7 +176,7 @@ export function redactSecrets(text: string): string {
 	return text;
 }
 
-function appendLog(id: string, chunk: string): void {
+export function appendLog(id: string, chunk: string): void {
 	chunk = redactSecrets(chunk);
 	const state = live(id);
 	state.logs.push(chunk);
@@ -489,7 +490,7 @@ async function seedDeclaredPorts(row: InstanceRow): Promise<void> {
 	}
 }
 
-const surfaceLabel = (mode: InstanceMode) =>
+export const surfaceLabel = (mode: InstanceMode) =>
 	mode === 'terminal' ? 'ttyd terminal' : 'code-server';
 
 /**
@@ -641,7 +642,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		// postStartCommand ran before the injections above, and its launcher bails when the binary
 		// is missing — so a container whose build-time ttyd install failed got it too late to be
 		// started. No-ops (one accessibility probe) whenever postStart already brought the port up.
-		await relaunchSurface(row);
+		await relaunchForStart(row);
 
 		// Everything the instance needs is in place, so open it to the user: this is what lights up
 		// Open IDE/terminal, the proxy, and the health and log-capture monitors.
@@ -915,8 +916,13 @@ const RELAUNCH_TIMEOUT_MS = 10 * 60_000;
  * its own, so this is what brings either back. Resolves false only when the launcher never ran, so
  * a caller knows a retry can't start a second copy beside one still installing.
  */
-export async function relaunchSurface(row: InstanceRow): Promise<boolean> {
+export async function relaunchSurface(
+	row: InstanceRow,
+	opts: { onlyIfDown?: boolean } = {}
+): Promise<boolean> {
 	if (!row.container_id) return true;
+	const down = !(await surfaceAccessible(row.host_port));
+	if (opts.onlyIfDown && !down) return true;
 
 	// No run survives a container restart, but its marker does when the container was stopped out
 	// from under it — left in place, every launcher would keep opening a plain shell instead of Claude.
@@ -925,7 +931,7 @@ export async function relaunchSurface(row: InstanceRow): Promise<boolean> {
 	// outlives it — left in place, a restarted IDE container never reopens the Claude terminal.
 	if (row.mode !== 'terminal') steps.push(`rm -f "$HOME/${TERMINAL_LAUNCHED_MARKER}"`);
 	// Only launch a surface that is actually down, so a healthy one never gets a second daemon.
-	if (!(await surfaceAccessible(row.host_port))) steps.push(launchCommandFor(row.mode));
+	if (down) steps.push(launchCommandFor(row.mode));
 
 	// Both launchers resolve paths off `$PWD`, which under postStartCommand is the workspace
 	// folder; an exec only inherits the image's WorkingDir, so re-establish it explicitly.
@@ -948,7 +954,7 @@ export async function startInstance(id: string): Promise<InstanceRow> {
 	if (!row.container_id) throw new Error('Instance has no container yet');
 	const ok = await startContainer(row.container_id);
 	// Awaited so the first health tick after the reconcile below already sees a listening port.
-	if (ok) await relaunchSurface(row);
+	if (ok) await relaunchForStart(row);
 	updateInstance(id, {
 		status: ok ? 'running' : 'error',
 		error: ok ? null : 'Failed to start container'
