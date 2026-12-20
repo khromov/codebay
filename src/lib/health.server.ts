@@ -1,5 +1,5 @@
 import { type InstanceRow } from './db.server.ts';
-import { isRunning, publishedContainerPorts } from './docker.server.ts';
+import { publishedContainerPorts, runningSince } from './docker.server.ts';
 import { broadcastHealth, relaunchSurface } from './instances.server.ts';
 import { resolveInjections } from './injections.server.ts';
 import type { InstanceHealth } from '../types.ts';
@@ -13,6 +13,8 @@ interface Monitor {
 	timer: ReturnType<typeof setTimeout>;
 	startedAt: number;
 	everAccessible: boolean;
+	/** The container start a relaunch was last attempted for, so each start gets exactly one. */
+	relaunchedFor: string | null;
 }
 
 // Pin to globalThis so dev-mode hot reload doesn't orphan the interval timers.
@@ -34,7 +36,7 @@ export async function surfaceAccessible(port: number): Promise<boolean> {
 	}
 }
 
-async function check(row: InstanceRow): Promise<InstanceHealth> {
+async function check(row: InstanceRow): Promise<{ health: InstanceHealth; since: string | null }> {
 	const down: InstanceHealth = {
 		containerRunning: false,
 		codeServerAccessible: false,
@@ -42,13 +44,15 @@ async function check(row: InstanceRow): Promise<InstanceHealth> {
 		openPorts: [],
 		checkedAt: Date.now()
 	};
-	if (!row.container_id || !(await isRunning(row.container_id))) return down;
+	const containerId = row.container_id;
+	const since = containerId ? await runningSince(containerId) : null;
+	if (!containerId || since === null) return { health: down, since: null };
 
 	// Probes as the recorded remote user, so `$HOME` resolves to the one the injection wrote to.
-	const target = { containerId: row.container_id, remoteUser: row.remote_user, instance: row };
+	const target = { containerId, remoteUser: row.remote_user, instance: row };
 	const [accessible, openPorts, injectionResults] = await Promise.all([
 		surfaceAccessible(row.host_port),
-		publishedContainerPorts(row.container_id),
+		publishedContainerPorts(containerId),
 		Promise.all(
 			resolveInjections(row.mode)
 				.filter((i) => i.check)
@@ -60,11 +64,14 @@ async function check(row: InstanceRow): Promise<InstanceHealth> {
 		)
 	]);
 	return {
-		containerRunning: true,
-		codeServerAccessible: accessible,
-		injections: injectionResults,
-		openPorts,
-		checkedAt: Date.now()
+		health: {
+			containerRunning: true,
+			codeServerAccessible: accessible,
+			injections: injectionResults,
+			openPorts,
+			checkedAt: Date.now()
+		},
+		since
 	};
 }
 
@@ -81,7 +88,7 @@ export function nextProbeDelay(
 }
 
 async function tick(row: InstanceRow, mon: Monitor): Promise<void> {
-	const snapshot = await check(row);
+	const { health: snapshot, since } = await check(row);
 	broadcastHealth(row.id, snapshot);
 	// Replaced or stopped while the probe was in flight — rescheduling would leak a second chain.
 	if (monitors.get(row.id) !== mon) return;
@@ -91,6 +98,16 @@ async function tick(row: InstanceRow, mon: Monitor): Promise<void> {
 	}
 	mon.snapshot = snapshot;
 	mon.everAccessible ||= snapshot.codeServerAccessible;
+	// A dead port on a live container means postStartCommand never re-ran (it only fires under
+	// `devcontainer up`). Keyed on the container's start, not the monitor's, so a restart between
+	// two ticks is caught too while a wedged container still gets one attempt rather than a loop.
+	if (!snapshot.codeServerAccessible && since !== mon.relaunchedFor) {
+		mon.relaunchedFor = since;
+		await relaunchSurface(row).catch(() => undefined);
+		if (monitors.get(row.id) !== mon) return;
+		void tick(row, mon);
+		return;
+	}
 	const delay = nextProbeDelay(snapshot, mon.everAccessible, Date.now() - mon.startedAt);
 	mon.timer = setTimeout(() => void tick(row, mon), delay);
 }
@@ -103,24 +120,12 @@ function startHealthMonitor(row: InstanceRow): Monitor {
 		// Placeholder until the seed tick completes; it self-reschedules from then on.
 		timer: setTimeout(() => undefined, 0),
 		startedAt: Date.now(),
-		everAccessible: false
+		everAccessible: false,
+		relaunchedFor: null
 	};
 	monitors.set(row.id, mon);
-	// Seed a snapshot rather than making the UI wait a full interval (the tick self-reschedules
-	// the fast/slow probe chain from here), then use the seed to decide whether to relaunch.
-	void tick(row, mon).then(async () => {
-		if (monitors.get(row.id) !== mon) return;
-		const seeded = mon.snapshot;
-		if (!seeded?.containerRunning || seeded.codeServerAccessible) return;
-		// A live container with a dead port means postStartCommand never re-ran — it only fires
-		// under `devcontainer up`. Covers starts codebay didn't perform (a daemon restart, a bare
-		// `docker start`); once per monitor, so a genuinely wedged container isn't exec'd in a loop.
-		await relaunchSurface(row).catch(() => undefined);
-		if (monitors.get(row.id) !== mon) return;
-		// Drop the seed tick's already-scheduled probe and re-probe now, so a single chain survives.
-		clearTimeout(mon.timer);
-		void tick(row, mon);
-	});
+	// Seed a snapshot rather than making the UI wait a full interval; the tick self-reschedules.
+	void tick(row, mon);
 	return mon;
 }
 

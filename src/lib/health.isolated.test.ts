@@ -1,5 +1,12 @@
-import { describe, expect, test } from 'bun:test';
-import { nextProbeDelay, surfaceAccessible } from './health.server.ts';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { PassThrough } from 'node:stream';
+import { insertInstance, type InstanceRow } from './db.server.ts';
+import {
+	nextProbeDelay,
+	stopHealthMonitor,
+	surfaceAccessible,
+	syncHealthMonitors
+} from './health.server.ts';
 import type { InstanceHealth } from '../types.ts';
 
 function health(overrides: Partial<InstanceHealth>): InstanceHealth {
@@ -55,5 +62,90 @@ describe('surfaceAccessible', () => {
 			await surface.stop(true);
 			await sink.stop(true);
 		}
+	});
+});
+
+describe('relaunching a dead surface', () => {
+	const g = globalThis as unknown as { __codebayDocker?: Promise<unknown> };
+	const realFetch = globalThis.fetch;
+	let row: InstanceRow;
+
+	afterEach(() => {
+		stopHealthMonitor(row.id);
+		globalThis.fetch = realFetch;
+		g.__codebayDocker = undefined;
+	});
+
+	/** `startedAt` is read on every inspect, so a test can restart the container between ticks. */
+	function fakeContainer(state: { startedAt: string }) {
+		const scripts: string[] = [];
+		const container = {
+			inspect: async () => ({ State: { Running: true, StartedAt: state.startedAt } }),
+			exec: async (cfg: { Cmd: string[] }) => {
+				scripts.push(cfg.Cmd[2] ?? '');
+				return {
+					start: async () => new PassThrough().end(),
+					modem: { demuxStream: (s: PassThrough) => s.resume() },
+					inspect: async () => ({ ExitCode: 0 })
+				};
+			}
+		};
+		g.__codebayDocker = Promise.resolve({ getContainer: () => container });
+		return () => scripts.filter((s) => s.includes('code-server --bind-addr')).length;
+	}
+
+	function monitor(surfaceUp: boolean): void {
+		globalThis.fetch = (async () => {
+			if (!surfaceUp) throw new Error('ECONNREFUSED');
+			return new Response('ok');
+		}) as unknown as typeof fetch;
+		row = {
+			id: `health-relaunch-${crypto.randomUUID()}`,
+			name: 'health-relaunch',
+			source_path: '/src',
+			workspace_path: '/ws',
+			host_port: 8001,
+			container_id: 'container-abc',
+			remote_workspace_folder: '/workspace',
+			status: 'running',
+			error: null,
+			created_at: Date.now(),
+			bridge_token: 'tok',
+			remote_user: 'node',
+			image_source: 'local',
+			avatar: null,
+			mode: 'ide',
+			terminal_split: 0,
+			config_migrated: 1
+		};
+		insertInstance(row);
+		syncHealthMonitors([row]);
+	}
+
+	async function eventually(done: () => boolean, ms = 3000): Promise<void> {
+		const deadline = Date.now() + ms;
+		while (!done() && Date.now() < deadline) await Bun.sleep(10);
+		expect(done()).toBe(true);
+	}
+
+	test('relaunches once per container start, including a restart no tick saw', async () => {
+		const state = { startedAt: '2026-01-01T00:00:00Z' };
+		const relaunches = fakeContainer(state);
+		monitor(false);
+		await eventually(() => relaunches() === 1);
+		// The re-probe right after the relaunch still finds it down, but this start already had its try.
+		await Bun.sleep(200);
+		expect(relaunches()).toBe(1);
+
+		// A `docker restart` between two ticks: the container never looked stopped, only newer.
+		state.startedAt = '2026-01-01T00:05:00Z';
+		await eventually(() => relaunches() === 2);
+	});
+
+	test('leaves a surface that answers alone', async () => {
+		const relaunches = fakeContainer({ startedAt: '2026-01-01T00:00:00Z' });
+		monitor(true);
+		await Bun.sleep(200);
+		expect(relaunches()).toBe(0);
 	});
 });
