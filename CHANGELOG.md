@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.17.3](https://github.com/khromov/codebay/compare/codebay-v0.17.2...codebay-v0.17.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* **agent-runs:** settle a run that answered but stays up for background work ([#244](https://github.com/khromov/codebay/issues/244)) ([79e638e](https://github.com/khromov/codebay/commit/79e638ecc6e9b52d32f4aab56d8917883cb31aab))
+* **agent-runs:** wait for the mirror to catch up before folding a finished run ([#245](https://github.com/khromov/codebay/issues/245)) ([4da6e58](https://github.com/khromov/codebay/commit/4da6e5812fd92cfbef102294e241dd68b84ebcb4))
+* **deps:** bump dependencies, fix audit, and require Bun 1.4 ([#241](https://github.com/khromov/codebay/issues/241)) ([04bf101](https://github.com/khromov/codebay/commit/04bf101f79cee69e1f815e978f63133ddeca96ff))
+* **devcontainer:** install code-server without a blocking entrypoint so docker-in-docker's docker-init.sh runs ([#268](https://github.com/khromov/codebay/issues/268)) ([99c9b04](https://github.com/khromov/codebay/commit/99c9b04607c9c2a5ac36ee87fb8bc47527575ab5))
+* **injections:** write ~/.claude.json owner-only ([#259](https://github.com/khromov/codebay/issues/259)) ([8e624f8](https://github.com/khromov/codebay/commit/8e624f866d09d7fdc282ddd470d5ff55729d14c8))
+* **proxy:** reject /p/:id/ paths that normalise outside the instance prefix ([#262](https://github.com/khromov/codebay/issues/262)) ([a34ac39](https://github.com/khromov/codebay/commit/a34ac39f7179b57128a599280d3c82eba6f9e6b0))
+* **security:** keep uploads and new workspaces inside their instance directory ([#260](https://github.com/khromov/codebay/issues/260)) ([35c22e1](https://github.com/khromov/codebay/commit/35c22e10b7c31e6296cec8ef6739f58b788a6b9d))
+* **security:** quote host file names in container file scripts ([#246](https://github.com/khromov/codebay/issues/246)) ([d74c728](https://github.com/khromov/codebay/commit/d74c72868f142511adc27dcba5f31636b4e90d74))
+* **security:** stop bridge log injection and coalesce attention reconciles ([#255](https://github.com/khromov/codebay/issues/255)) ([036c588](https://github.com/khromov/codebay/commit/036c588b6c47703c7b2fdccb1ab2dc8e9fc13f6f))
+* **security:** stop the health probe following redirects and gate container OSC 52 clipboard writes ([#256](https://github.com/khromov/codebay/issues/256)) ([f6a7151](https://github.com/khromov/codebay/commit/f6a7151db164d38644c39d978c9c77e174342e46))
+* **security:** verify the ttyd download against its release's SHA256SUMS ([#249](https://github.com/khromov/codebay/issues/249)) ([2aa7193](https://github.com/khromov/codebay/commit/2aa719359d2f730eb3aa847c8e72cc1163a0bfe9))
+* **terminal:** guard the ttyd launcher by its port, not by process name ([#261](https://github.com/khromov/codebay/issues/261)) ([7cf06c6](https://github.com/khromov/codebay/commit/7cf06c63557d6fcf40d84fdebbd44dc6113e4541))
+
 ## [0.17.2](https://github.com/khromov/codebay/compare/codebay-v0.17.1...codebay-v0.17.2) (2026-11-14)
 
 
