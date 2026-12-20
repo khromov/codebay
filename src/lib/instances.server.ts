@@ -895,10 +895,10 @@ function quote(value: string): string {
 
 /**
  * `postStartCommand` is a devcontainer-CLI lifecycle hook, not a container entrypoint, so a plain
- * `docker start` never re-runs it and the ttyd daemon it backgrounded is gone. IDE mode only
- * survives because the code-server feature ships an entrypoint of its own; ttyd has no equivalent.
- * Both launchers are guarded by a probe of their own port, so re-running one against a healthy
- * container is a no-op.
+ * `docker start` never re-runs it and the surface it backgrounded is gone. Neither surface has an
+ * entrypoint of its own (code-server's upstream one blocked every feature entrypoint after it), so
+ * this is what brings either back. Both launchers are guarded by a probe of their own port, so
+ * re-running one against a healthy container is a no-op.
  */
 export async function relaunchSurface(row: InstanceRow): Promise<void> {
 	if (!row.container_id) return;
@@ -909,8 +909,7 @@ export async function relaunchSurface(row: InstanceRow): Promise<void> {
 	// The folderOpen task's run-once gate is meant to span one container run, but the marker file
 	// outlives it — left in place, a restarted IDE container never reopens the Claude terminal.
 	if (row.mode !== 'terminal') steps.push(`rm -f "$HOME/${TERMINAL_LAUNCHED_MARKER}"`);
-	// code-server comes back on its own (its feature ships a container entrypoint), so only launch
-	// a surface that is actually down rather than racing the entrypoint for the port.
+	// Only launch a surface that is actually down, so a healthy one never gets a second daemon.
 	if (!(await surfaceAccessible(row.host_port))) steps.push(launchCommandFor(row.mode));
 	if (!steps.length) return;
 

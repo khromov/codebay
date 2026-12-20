@@ -27,7 +27,12 @@ import { isTrackedFile, restoreTrackedFile } from './git.server.ts';
 import { getOption, type InstanceMode } from './db.server.ts';
 import { claudePermissionFlags, type ClaudePermissionMode, type PortForward } from '../types.ts';
 
-const CODE_SERVER_FEATURE = 'ghcr.io/coder/devcontainer-features/code-server:1';
+/**
+ * Any tag or digest of coder's code-server feature, whose entrypoint runs code-server in the
+ * foreground and never returns — stalling every feature entrypoint after it, dockerd's included.
+ */
+const UPSTREAM_CODE_SERVER_FEATURE =
+	/^ghcr\.io\/coder\/devcontainer-features\/code-server(?:[:@]|$)/;
 
 /**
  * Installs the Claude Code CLI into the default image. Needs Node — supplied by NODE_FEATURE.
@@ -65,6 +70,35 @@ const TMUX_FEATURE_INSTALL =
 	`${TMUX_INSTALL_SCRIPT}\n` +
 	') || echo "codebay-tmux: install failed (non-fatal); the manager retries after the container starts"\n' +
 	'exit 0\n';
+
+/** Relative to .devcontainer/. Only written for IDE-mode instances. */
+const CODE_SERVER_FEATURE_DIR = 'codebay-code-server';
+
+const CODE_SERVER_FEATURE_METADATA = {
+	id: 'codebay-code-server',
+	version: '1.0.0',
+	name: 'code-server (Codebay)',
+	description:
+		'Installs code-server at image build time and registers no entrypoint; Codebay launches it from postStartCommand.',
+	// Carried over from the upstream feature, so every image still has the curl its install needs.
+	dependsOn: { 'ghcr.io/devcontainers/features/common-utils:2': {} }
+};
+
+/**
+ * Fatal, unlike tmux/ttyd: nothing installs code-server after the build, and an IDE instance
+ * without it is dead. Fetched to a file because `curl | sh` reports sh's status, not curl's.
+ */
+const CODE_SERVER_FEATURE_INSTALL =
+	'#!/bin/sh\n' +
+	'set -e\n' +
+	'if command -v code-server >/dev/null 2>&1; then echo "codebay-code-server: already installed"; exit 0; fi\n' +
+	'installer=$(mktemp)\n' +
+	'curl -fsSL https://code-server.dev/install.sh -o "$installer"\n' +
+	// Only the standalone-archive fallback reads --prefix, which otherwise lands in root's ~/.local.
+	'sh "$installer" --prefix=/usr/local\n' +
+	'rm -f "$installer"\n' +
+	'rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/code-server"\n' +
+	'command -v code-server >/dev/null 2>&1 || { echo "codebay-code-server: code-server is not on PATH after the install" >&2; exit 1; }\n';
 
 /** Relative to .devcontainer/. Only written for terminal-mode instances. */
 const TTYD_FEATURE_DIR = 'codebay-ttyd';
@@ -117,10 +151,12 @@ const MANAGER_GIT_EXCLUDES = [
 	'/.devcontainer/*/codebay-tmux/',
 	'/.devcontainer/*/codebay-ttyd/',
 	'/.devcontainer/*/codebay-claude/',
+	'/.devcontainer/*/codebay-code-server/',
 	'*.codebay-backup',
 	'/.devcontainer/codebay-tmux/',
 	'/.devcontainer/codebay-ttyd/',
 	'/.devcontainer/codebay-claude/',
+	'/.devcontainer/codebay-code-server/',
 	'/.devcontainer/codebay-terminal.sh',
 	'/.vscode/tasks.json',
 	// Self-excluding on top of this (see uploads.server.ts), so an already-running instance whose
@@ -649,6 +685,7 @@ export async function writeOverrideConfig(
 	const tmuxFeatureKey = featureKey(TMUX_FEATURE_DIR);
 	const ttydFeatureKey = featureKey(TTYD_FEATURE_DIR);
 	const claudeFeatureKey = featureKey(CLAUDE_FEATURE_DIR);
+	const codeServerFeatureKey = featureKey(CODE_SERVER_FEATURE_DIR);
 
 	// Terminal mode swaps code-server for ttyd; otherwise (tmux, tooling) the two are identical.
 	// Claude Code: the default image needs the upstream features, while terminal mode on a
@@ -656,11 +693,12 @@ export async function writeOverrideConfig(
 	// upstream Node feature would run nvm, which any image setting NPM_CONFIG_PREFIX breaks on.
 	// IDE mode on a project config stays hands-off: the project owns its tooling.
 	const needsClaude = isTerminal || !hadConfig;
+	// Codebay installs and launches code-server itself, so a project's own copy of the upstream
+	// feature would only put the blocking entrypoint back (Codebay always overrode that key anyway).
+	if (!isTerminal) dropUpstreamCodeServerFeature(config);
 	config.features = {
 		...(config.features ?? {}),
-		...(isTerminal
-			? { [ttydFeatureKey]: {} }
-			: { [CODE_SERVER_FEATURE]: { host: '0.0.0.0', port: CODE_SERVER_PORT, auth: 'none' } }),
+		...(isTerminal ? { [ttydFeatureKey]: {} } : { [codeServerFeatureKey]: {} }),
 		[tmuxFeatureKey]: {},
 		...(needsClaude ? { [GITHUB_CLI_FEATURE]: {} } : {}),
 		...(!hadConfig
@@ -715,9 +753,20 @@ export async function writeOverrideConfig(
 	await writeFile(target, JSON.stringify(config, null, 2) + '\n', 'utf8');
 
 	if (isTerminal) {
-		await writeTtydFeature(featureRoot);
+		await writeLocalFeature(
+			featureRoot,
+			TTYD_FEATURE_DIR,
+			TTYD_FEATURE_METADATA,
+			TTYD_FEATURE_INSTALL
+		);
 		await writeTerminalLaunchScript(workspaceDir, permissionMode);
 	} else {
+		await writeLocalFeature(
+			featureRoot,
+			CODE_SERVER_FEATURE_DIR,
+			CODE_SERVER_FEATURE_METADATA,
+			CODE_SERVER_FEATURE_INSTALL
+		);
 		// Staged next to the config; codeServerLaunch copies it into the user-data dir on first start.
 		await writeFile(
 			join(workspaceDir, '.devcontainer', CODE_SERVER_SETTINGS_FILE),
@@ -728,9 +777,21 @@ export async function writeOverrideConfig(
 		await writeTerminalTask(workspaceDir, permissionMode);
 	}
 
-	await writeTmuxFeature(featureRoot);
+	await writeLocalFeature(
+		featureRoot,
+		TMUX_FEATURE_DIR,
+		TMUX_FEATURE_METADATA,
+		TMUX_FEATURE_INSTALL
+	);
 
-	if (isTerminal && hadConfig) await writeClaudeFeature(featureRoot);
+	if (isTerminal && hadConfig) {
+		await writeLocalFeature(
+			featureRoot,
+			CLAUDE_FEATURE_DIR,
+			CLAUDE_FEATURE_METADATA,
+			CLAUDE_FEATURE_INSTALL
+		);
+	}
 
 	await writeLocalGitExclude(workspaceDir);
 
@@ -750,6 +811,12 @@ function isClaudeRestoreMount(mount: unknown): boolean {
 	);
 }
 
+function dropUpstreamCodeServerFeature(config: DevcontainerConfig): void {
+	for (const key of Object.keys(config.features ?? {})) {
+		if (UPSTREAM_CODE_SERVER_FEATURE.test(key)) delete config.features![key];
+	}
+}
+
 /** `codebay-tmux` has been injected into every config this manager has ever written. */
 const OVERRIDE_FINGERPRINT = TMUX_FEATURE_DIR;
 
@@ -761,10 +828,10 @@ const LEGACY_BACKUP_SUFFIX = '.codebay-backup';
  * merge input, the stale features would resurrect and the launcher would chain onto itself.
  */
 function stripLegacyInjections(config: DevcontainerConfig): void {
+	dropUpstreamCodeServerFeature(config);
 	if (config.features) {
 		for (const key of Object.keys(config.features)) {
 			if (
-				key === CODE_SERVER_FEATURE ||
 				key.includes(TMUX_FEATURE_DIR) ||
 				key.includes(TTYD_FEATURE_DIR) ||
 				key.includes(CLAUDE_FEATURE_DIR)
@@ -920,43 +987,22 @@ async function writeLocalGitExclude(workspaceDir: string): Promise<void> {
 	await writeFile(excludePath, existing ? `${existing}\n\n${block}` : block, 'utf8');
 }
 
-async function writeTmuxFeature(featureRoot: string): Promise<void> {
-	const dir = join(featureRoot, TMUX_FEATURE_DIR);
+async function writeLocalFeature(
+	featureRoot: string,
+	name: string,
+	metadata: object,
+	install: string
+): Promise<void> {
+	const dir = join(featureRoot, name);
 	await mkdir(dir, { recursive: true }).catch(() => {});
 	await writeFile(
 		join(dir, 'devcontainer-feature.json'),
-		JSON.stringify(TMUX_FEATURE_METADATA, null, 2) + '\n',
+		JSON.stringify(metadata, null, 2) + '\n',
 		'utf8'
 	);
 	const installPath = join(dir, 'install.sh');
-	await writeFile(installPath, TMUX_FEATURE_INSTALL, 'utf8');
+	await writeFile(installPath, install, 'utf8');
 	// writeFile's mode only applies on creation; chmod covers rewrites too.
-	await chmod(installPath, 0o755);
-}
-
-async function writeClaudeFeature(featureRoot: string): Promise<void> {
-	const dir = join(featureRoot, CLAUDE_FEATURE_DIR);
-	await mkdir(dir, { recursive: true }).catch(() => {});
-	await writeFile(
-		join(dir, 'devcontainer-feature.json'),
-		JSON.stringify(CLAUDE_FEATURE_METADATA, null, 2) + '\n',
-		'utf8'
-	);
-	const installPath = join(dir, 'install.sh');
-	await writeFile(installPath, CLAUDE_FEATURE_INSTALL, 'utf8');
-	await chmod(installPath, 0o755);
-}
-
-async function writeTtydFeature(featureRoot: string): Promise<void> {
-	const dir = join(featureRoot, TTYD_FEATURE_DIR);
-	await mkdir(dir, { recursive: true }).catch(() => {});
-	await writeFile(
-		join(dir, 'devcontainer-feature.json'),
-		JSON.stringify(TTYD_FEATURE_METADATA, null, 2) + '\n',
-		'utf8'
-	);
-	const installPath = join(dir, 'install.sh');
-	await writeFile(installPath, TTYD_FEATURE_INSTALL, 'utf8');
 	await chmod(installPath, 0o755);
 }
 

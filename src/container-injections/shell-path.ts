@@ -13,8 +13,8 @@ export const PATH_MARKER_END = '# <<< codebay path <<<';
  * execs `bash -lc` with the container's env, so that value is the **login** PATH: the image's
  * `ENV PATH` plus whatever `/etc/profile.d` adds, including the devcontainer CLI's
  * `00-restore-env.sh`. Non-login interactive shells never read those files, and code-server
- * (started by its feature's entrypoint via `su`, which resets PATH to `ENV_PATH`) hands them a
- * stripped PATH. That's why a second IDE terminal tab couldn't find a tool such as `claude` in
+ * (once started by its feature's entrypoint via `su`, which resets PATH to `ENV_PATH`) handed them
+ * a stripped PATH. That's why a second IDE terminal tab couldn't find a tool such as `claude` in
  * `/usr/local/share/npm-global/bin` while the tmux terminal (`$SHELL -l`) could.
  *
  * Each entry is re-added behind a `case` guard, so the block never duplicates an entry and is a
