@@ -280,7 +280,10 @@ describe('relaunching a dead surface', () => {
 			startedAt: '2026-01-01T00:00:00Z',
 			gate: new Promise<void>((resolve) => (open = resolve))
 		});
-		const gatedRow = instanceRow({ id: `health-gated-${crypto.randomUUID()}`, container_id: gatedId });
+		const gatedRow = instanceRow({
+			id: `health-gated-${crypto.randomUUID()}`,
+			container_id: gatedId
+		});
 		insertInstance(gatedRow);
 		try {
 			const stale = listInstances();
