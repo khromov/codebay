@@ -550,7 +550,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		// and it has to be mounted *after* the drain above, or a rebuild would restore a stale mirror.
 		const mirrorDir = claudeMirrorDir(row.id);
 		mkdirSync(mirrorDir, { recursive: true });
-		const { imageSource, configPath, overrideConfigPath } = await writeOverrideConfig(
+		const { imageSource, configPath, overrideConfigPath, notes } = await writeOverrideConfig(
 			row.workspace_path,
 			row.host_port,
 			forwards,
@@ -561,6 +561,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 			mirrorDir
 		);
 		updateInstance(row.id, { image_source: imageSource });
+		for (const note of notes) appendLog(row.id, `${note}\n`);
 
 		const noCache = opts.noCache || getOption('disable_build_cache') === '1';
 		if (noCache) appendLog(row.id, `Building without cache (--build-no-cache)\n`);

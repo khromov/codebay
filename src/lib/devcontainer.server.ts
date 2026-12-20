@@ -28,11 +28,12 @@ import { getOption, type InstanceMode } from './db.server.ts';
 import { claudePermissionFlags, type ClaudePermissionMode, type PortForward } from '../types.ts';
 
 /**
- * Any tag, digest or casing of coder's code-server feature (the CLI lowercases ids), whose entrypoint
- * runs code-server in the foreground and never returns — stalling every feature entrypoint after it.
+ * Coder's code-server feature in any registry, tag, digest or casing (the CLI lowercases ids), plus a
+ * vendored `./code-server` copy and the release tarball: its entrypoint runs code-server in the
+ * foreground and never returns, stalling every feature entrypoint after it.
  */
 const UPSTREAM_CODE_SERVER_FEATURE =
-	/^(?:ghcr\.io\/)?coder\/devcontainer-features\/code-server(?:[:@]|$)/i;
+	/(?:^|\/)code-server(?:[:@]|$)|\/devcontainer-feature-code-server\.tgz$/i;
 
 /**
  * Installs the Claude Code CLI into the default image. Needs Node — supplied by NODE_FEATURE.
@@ -80,27 +81,42 @@ const CODE_SERVER_FEATURE_METADATA = {
 	name: 'code-server (Codebay)',
 	description:
 		'Installs code-server at image build time and registers no entrypoint; Codebay launches it from postStartCommand.',
+	// Named apart from the installer's own `VERSION`, so an image's env can never stand in for them.
+	options: {
+		codeServerVersion: { type: 'string', default: '' },
+		codeServerExtensions: { type: 'string', default: '' }
+	},
 	// Carried over from the upstream feature, so every image still has the curl its install needs.
 	dependsOn: { 'ghcr.io/devcontainers/features/common-utils:2': {} }
 };
 
 /**
- * Fatal, unlike tmux/ttyd: nothing installs code-server after the build, and an IDE instance
- * without it is dead. Fetched to a file because `curl | sh` reports sh's status, not curl's.
+ * Fatal, unlike tmux/ttyd: nothing installs code-server after the build, and an IDE instance without
+ * it is dead — unless the image already ships one, which a firewalled build then keeps.
  */
 const CODE_SERVER_FEATURE_INSTALL =
 	'#!/bin/sh\n' +
-	'set -e\n' +
+	'version="${CODESERVERVERSION-}"; extensions="${CODESERVEREXTENSIONS-}"\n' +
 	// The installer takes these from the environment, so an image's own `ENV VERSION=…` would pick
 	// the release (the upstream feature masked it with an empty `version` option).
-	'unset VERSION OS ARCH DISTRO EDGE DRY_RUN TRACE RSH_ARGS OPTIONAL\n' +
+	'unset VERSION OS ARCH DISTRO EDGE DRY_RUN TRACE RSH RSH_ARGS OPTIONAL METHOD YARN_PATH BREW_PATH\n' +
+	'had=$(command -v code-server || true)\n' +
 	'installer=$(mktemp)\n' +
-	'curl -fsSL https://code-server.dev/install.sh -o "$installer"\n' +
-	// Only the standalone-archive fallback reads --prefix, which otherwise lands in root's ~/.local.
-	'sh "$installer" --prefix=/usr/local\n' +
+	// Fetched to a file because `curl | sh` reports sh's status, not curl's. Only the standalone-archive
+	// fallback reads --prefix, which otherwise lands in root's ~/.local.
+	'if curl -fsSL https://code-server.dev/install.sh -o "$installer" && ' +
+	'sh "$installer" --prefix=/usr/local ${version:+"--version=$version"}; then :\n' +
+	'elif [ -n "$had" ]; then echo "codebay-code-server: install failed; keeping the image\'s own $had" >&2\n' +
+	'else rm -f "$installer"; exit 1\n' +
+	'fi\n' +
 	'rm -f "$installer"\n' +
 	'rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/code-server"\n' +
-	'command -v code-server >/dev/null 2>&1 || { echo "codebay-code-server: code-server is not on PATH after the install" >&2; exit 1; }\n';
+	'command -v code-server >/dev/null 2>&1 || { echo "codebay-code-server: code-server is not on PATH after the install" >&2; exit 1; }\n' +
+	// Same as the upstream feature's `extensions` option: comma-separated, installed for the remote user.
+	'IFS=,; for ext in $extensions; do\n' +
+	'  [ -n "$ext" ] || continue\n' +
+	'  su "${_REMOTE_USER:-root}" -c "code-server --install-extension \'$ext\'" || { echo "codebay-code-server: could not install extension $ext" >&2; exit 1; }\n' +
+	'done\n';
 
 /** Relative to .devcontainer/. Only written for terminal-mode instances. */
 const TTYD_FEATURE_DIR = 'codebay-ttyd';
@@ -325,7 +341,7 @@ const CODE_SERVER_USER_DIR = '~/.local/share/code-server/User';
 const CODE_SERVER_APPLY_SETTINGS =
 	`mkdir -p ${CODE_SERVER_USER_DIR}; ` +
 	`[ -f ${CODE_SERVER_USER_DIR}/settings.json ] || ` +
-	`cp -f \\"$PWD/.devcontainer/${CODE_SERVER_SETTINGS_FILE}\\" ` +
+	`cp -f \\"\\$PWD/.devcontainer/${CODE_SERVER_SETTINGS_FILE}\\" ` +
 	`${CODE_SERVER_USER_DIR}/settings.json 2>/dev/null;`;
 
 // Fully detached (redirects + </dev/null + &) because `devcontainer up` waits for postStart's
@@ -356,7 +372,7 @@ function codeServerLaunch(blockingExtInstall: boolean): string {
 		// either — the payload text itself matches.
 		`(exec 3<>/dev/tcp/127.0.0.1/${CODE_SERVER_PORT}) 2>/dev/null || ` +
 		`nohup code-server --bind-addr 0.0.0.0:${CODE_SERVER_PORT} --auth none ` +
-		`--disable-workspace-trust \\"$PWD\\" >/tmp/code-server.log 2>&1 &` +
+		`--disable-workspace-trust \\"\\$PWD\\" >/tmp/code-server.log 2>&1 &` +
 		(blockingExtInstall ? '' : ` ${CODE_SERVER_INSTALL_EXT}`) +
 		`"`
 	);
@@ -409,7 +425,7 @@ const TTYD_LAUNCH =
 	// --url-arg forwards the connection URL's `?arg=` into the launcher's argv, so one ttyd serves
 	// both the Claude session and the split view's scratch shell (--writable is covered above).
 	`nohup ttyd --port ${TTYD_PORT} --writable --url-arg ` +
-	`bash \\"$PWD/.devcontainer/${TTYD_LAUNCH_SCRIPT_FILE}\\" >/tmp/ttyd.log 2>&1 &"`;
+	`bash \\"\\$PWD/.devcontainer/${TTYD_LAUNCH_SCRIPT_FILE}\\" >/tmp/ttyd.log 2>&1 &"`;
 
 /**
  * The launcher `postStartCommand` runs, exposed so a host-side relaunch can reuse the exact
@@ -650,7 +666,12 @@ export async function writeOverrideConfig(
 	permissionMode: ClaudePermissionMode = 'default',
 	envVars: { name: string; value: string }[] = [],
 	claudeRestoreDir: string | null = null
-): Promise<{ imageSource: string; configPath: string | null; overrideConfigPath: string }> {
+): Promise<{
+	imageSource: string;
+	configPath: string | null;
+	overrideConfigPath: string;
+	notes: string[];
+}> {
 	const isTerminal = mode === 'terminal';
 	const canonical = findDevcontainerConfig(workspaceDir);
 	const target = overrideConfigPath(workspaceDir, canonical);
@@ -697,10 +718,10 @@ export async function writeOverrideConfig(
 	const needsClaude = isTerminal || !hadConfig;
 	// Codebay installs and launches code-server itself, so a project's own copy of the upstream
 	// feature would only put the blocking entrypoint back (Codebay always overrode that key anyway).
-	if (!isTerminal) dropUpstreamCodeServerFeature(config);
+	const carried = isTerminal ? null : dropUpstreamCodeServerFeature(config);
 	config.features = {
 		...(config.features ?? {}),
-		...(isTerminal ? { [ttydFeatureKey]: {} } : { [codeServerFeatureKey]: {} }),
+		...(isTerminal ? { [ttydFeatureKey]: {} } : { [codeServerFeatureKey]: carried!.options }),
 		[tmuxFeatureKey]: {},
 		...(needsClaude ? { [GITHUB_CLI_FEATURE]: {} } : {}),
 		...(!hadConfig
@@ -797,7 +818,12 @@ export async function writeOverrideConfig(
 
 	await writeLocalGitExclude(workspaceDir);
 
-	return { imageSource, configPath: canonical, overrideConfigPath: target };
+	return {
+		imageSource,
+		configPath: canonical,
+		overrideConfigPath: target,
+		notes: carried?.notes ?? []
+	};
 }
 
 /** Where the instance's host-side Claude mirror is mounted, for `claude-history` to restore from. */
@@ -813,10 +839,34 @@ function isClaudeRestoreMount(mount: unknown): boolean {
 	);
 }
 
-function dropUpstreamCodeServerFeature(config: DevcontainerConfig): void {
-	for (const key of Object.keys(config.features ?? {})) {
-		if (UPSTREAM_CODE_SERVER_FEATURE.test(key)) delete config.features![key];
+/**
+ * Codebay's own install honours the upstream `version` and `extensions` options; every other one
+ * configured the entrypoint Codebay drops, so the boot log says which were ignored.
+ */
+function dropUpstreamCodeServerFeature(config: DevcontainerConfig): {
+	options: Record<string, string>;
+	notes: string[];
+} {
+	const options: Record<string, string> = {};
+	const notes: string[] = [];
+	for (const [key, value] of Object.entries(config.features ?? {})) {
+		if (!UPSTREAM_CODE_SERVER_FEATURE.test(key)) continue;
+		delete config.features![key];
+		// A bare string is the spec's shorthand for the `version` option.
+		const given = typeof value === 'string' ? { version: value } : value;
+		const ignored: string[] = [];
+		const object = typeof given === 'object' && given !== null && !Array.isArray(given);
+		for (const [name, v] of Object.entries(object ? given : {})) {
+			if (name === 'version' && typeof v === 'string') options.codeServerVersion = v;
+			else if (name === 'extensions' && typeof v === 'string') options.codeServerExtensions = v;
+			else ignored.push(name);
+		}
+		notes.push(
+			`Replaced ${key} with Codebay's own code-server install` +
+				(ignored.length ? `; ignored its options: ${ignored.join(', ')}` : '')
+		);
 	}
+	return { options, notes };
 }
 
 /** `codebay-tmux` has been injected into every config this manager has ever written. */

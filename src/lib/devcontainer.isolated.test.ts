@@ -92,6 +92,29 @@ describe('launchCommandFor', () => {
 		expect(postStart()).not.toContain('pgrep -f');
 	});
 
+	// The launchers sit inside a double-quoted `bash -c`, so an outer-shell `$PWD` would splice the
+	// workspace path into the inner shell's source.
+	test.skipIf(process.platform === 'win32')(
+		'both launchers leave $PWD to the inner shell, so a hostile workspace path stays data',
+		() => {
+			const ws = join(dir, 'x"$(touch PWNED)`touch PWNED`y');
+			mkdirSync(ws);
+			const bin = join(dir, 'stub-bin');
+			mkdirSync(bin);
+			writeFileSync(join(bin, 'bash'), '#!/bin/sh\nprintf "%s" "$2" > "$OUT"\n', { mode: 0o755 });
+			for (const mode of ['ide', 'terminal'] as const) {
+				const out = join(dir, `${mode}-inner.sh`);
+				Bun.spawnSync([Bun.which('sh')!, '-c', launchCommandFor(mode)], {
+					cwd: ws,
+					env: { PATH: bin, OUT: out }
+				});
+				const inner = readFileSync(out, 'utf8');
+				expect(inner).toContain('"$PWD');
+				expect(inner).not.toContain('PWNED');
+			}
+		}
+	);
+
 	test('the IDE run-once marker has a single definition', async () => {
 		await writeOverrideConfig(dir, 8001, [], undefined, 'ide');
 		const task = readFileSync(join(dir, '.vscode', 'tasks.json'), 'utf8');
@@ -559,7 +582,15 @@ describe('writeOverrideConfig code-server feature', () => {
 				'GHCR.io/Coder/devcontainer-features/code-server:1': {},
 				// The deprecated GitHub-release shorthand.
 				'coder/devcontainer-features/code-server@v1': {},
+				// Mirrors, an explicit registry port, a vendored copy and the release tarball.
+				'registry.example.com/coder/devcontainer-features/code-server:1': {},
+				'docker.io/coder/devcontainer-features/code-server:1': {},
+				'ghcr.io:443/coder/devcontainer-features/code-server:1': {},
+				'./code-server': {},
+				'https://github.com/coder/devcontainer-features/releases/download/v1/devcontainer-feature-code-server.tgz':
+					{},
 				'ghcr.io/coder/devcontainer-features/code-server-extras:1': {},
+				'ghcr.io/example/features/vscode-server:1': {},
 				'ghcr.io/devcontainers/features/docker-in-docker:2': { moby: false }
 			}
 		});
@@ -568,11 +599,47 @@ describe('writeOverrideConfig code-server feature', () => {
 			'./codebay-code-server',
 			'./codebay-tmux',
 			'ghcr.io/coder/devcontainer-features/code-server-extras:1',
-			'ghcr.io/devcontainers/features/docker-in-docker:2'
+			'ghcr.io/devcontainers/features/docker-in-docker:2',
+			'ghcr.io/example/features/vscode-server:1'
 		]);
 		expect(readMerged().features['ghcr.io/devcontainers/features/docker-in-docker:2']).toEqual({
 			moby: false
 		});
+	});
+
+	test("carries the upstream version and extensions over, and names the options it can't", async () => {
+		writeProjectConfig({
+			image: 'ships/own:1',
+			features: {
+				'ghcr.io/coder/devcontainer-features/code-server:1': {
+					version: '4.90.0',
+					extensions: 'a.b,c.d',
+					host: '127.0.0.1',
+					port: 9000
+				}
+			}
+		});
+		const { notes } = await writeOverrideConfig(dir, 8001);
+		expect(readMerged().features['./codebay-code-server']).toEqual({
+			codeServerVersion: '4.90.0',
+			codeServerExtensions: 'a.b,c.d'
+		});
+		expect(notes).toEqual([
+			"Replaced ghcr.io/coder/devcontainer-features/code-server:1 with Codebay's own code-server install; ignored its options: host, port"
+		]);
+		const metadata = JSON.parse(
+			readFileSync(join(featureDir(), 'devcontainer-feature.json'), 'utf8')
+		);
+		expect(Object.keys(metadata.options)).toEqual(['codeServerVersion', 'codeServerExtensions']);
+	});
+
+	test('reads a bare string value as the version, per the features spec', async () => {
+		writeProjectConfig({
+			image: 'ships/own:1',
+			features: { 'ghcr.io/coder/devcontainer-features/code-server:1': '4.90.0' }
+		});
+		await writeOverrideConfig(dir, 8001);
+		expect(readMerged().features['./codebay-code-server']).toEqual({ codeServerVersion: '4.90.0' });
 	});
 
 	test("terminal mode leaves a project's own features alone", async () => {
@@ -672,22 +739,67 @@ describe('writeOverrideConfig code-server feature', () => {
 			expect(readFileSync(curlLog, 'utf8')).toContain('https://code-server.dev/install.sh');
 		});
 
+		// Every variable install.sh reads before its own `unset` (or never unsets at all).
+		const installerEnv = [
+			'VERSION',
+			'OS',
+			'ARCH',
+			'DISTRO',
+			'EDGE',
+			'DRY_RUN',
+			'TRACE',
+			'RSH',
+			'RSH_ARGS',
+			'OPTIONAL',
+			'METHOD',
+			'YARN_PATH',
+			'BREW_PATH'
+		];
+
 		test("keeps the image's own env from steering the installer", () => {
 			const seen = join(dir, 'installer-env');
-			const installer = `printf '%s|%s|%s|%s' "$VERSION" "$ARCH" "$DISTRO" "$DRY_RUN" > "${seen}"; printf '#!/bin/sh\\n' > "${join(bin, 'code-server')}"; chmod +x "${join(bin, 'code-server')}"`;
+			const installer = `printf '%s|' ${installerEnv.map((v) => `"$${v}"`).join(' ')} > "${seen}"; echo "$@" > "${join(dir, 'installer-args')}"; printf '#!/bin/sh\\n' > "${join(bin, 'code-server')}"; chmod +x "${join(bin, 'code-server')}"`;
 			symlinkSync(Bun.which('chmod')!, join(bin, 'chmod'));
 			const res = runInstall({
 				INSTALLER: installer,
-				VERSION: '2.4.1',
-				ARCH: 'bogus',
-				DISTRO: 'nope',
-				DRY_RUN: '1'
+				...Object.fromEntries(installerEnv.map((v) => [v, 'image-value']))
 			});
 			expect(res.exitCode).toBe(0);
-			expect(readFileSync(seen, 'utf8')).toBe('|||');
+			expect(readFileSync(seen, 'utf8')).toBe('|'.repeat(installerEnv.length));
+			expect(readFileSync(join(dir, 'installer-args'), 'utf8').trim()).toBe('--prefix=/usr/local');
 		});
 
-		test('fails the build when the download fails', () => {
+		test('pins a carried-over version and installs extensions as the remote user', () => {
+			const installer = `echo "$@" > "${join(dir, 'installer-args')}"; printf '#!/bin/sh\\n' > "${join(bin, 'code-server')}"; chmod +x "${join(bin, 'code-server')}"`;
+			symlinkSync(Bun.which('chmod')!, join(bin, 'chmod'));
+			const suLog = join(dir, 'su.log');
+			writeFileSync(join(bin, 'su'), `#!/bin/sh\necho "$*" >> "${suLog}"\n`, { mode: 0o755 });
+			const res = runInstall({
+				INSTALLER: installer,
+				CODESERVERVERSION: '4.90.0',
+				CODESERVEREXTENSIONS: 'a.b,c.d',
+				_REMOTE_USER: 'vscode'
+			});
+			expect(res.exitCode).toBe(0);
+			expect(readFileSync(join(dir, 'installer-args'), 'utf8').trim()).toBe(
+				'--prefix=/usr/local --version=4.90.0'
+			);
+			expect(readFileSync(suLog, 'utf8').trim().split('\n')).toEqual([
+				"vscode -c code-server --install-extension 'a.b'",
+				"vscode -c code-server --install-extension 'c.d'"
+			]);
+		});
+
+		// A firewalled build of an image that already ships code-server used to pass upstream, where
+		// `curl | sh` let a failed download fall through.
+		test("keeps the image's own code-server when the download fails", () => {
+			writeFileSync(join(bin, 'code-server'), '#!/bin/sh\n', { mode: 0o755 });
+			const res = runInstall({ CURL_FAIL: '1', INSTALLER: '' });
+			expect(res.exitCode).toBe(0);
+			expect(res.stderr.toString()).toContain("keeping the image's own");
+		});
+
+		test('fails the build when the download fails and there is no code-server to keep', () => {
 			const res = runInstall({ CURL_FAIL: '1', INSTALLER: '' });
 			expect(res.exitCode).not.toBe(0);
 		});
