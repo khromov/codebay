@@ -3,6 +3,7 @@ import { PassThrough } from 'node:stream';
 import { insertInstance, type InstanceRow } from './db.server.ts';
 import {
 	nextProbeDelay,
+	relaunchDue,
 	stopHealthMonitor,
 	surfaceAccessible,
 	syncHealthMonitors
@@ -65,6 +66,27 @@ describe('surfaceAccessible', () => {
 	});
 });
 
+describe('relaunchDue', () => {
+	test('relaunches a dead surface on the first start a monitor sees', () => {
+		expect(relaunchDue(null, 'start-1', false)).toBe(true);
+	});
+
+	test('relaunches after a restart, even one no tick saw the container stopped for', () => {
+		expect(relaunchDue('start-1', 'start-2', false)).toBe(true);
+	});
+
+	// relaunchSurface also clears the agent-run marker, which must survive a probe that merely
+	// times out while a run keeps the surface busy.
+	test('never relaunches within a start it has already seen', () => {
+		expect(relaunchDue('start-1', 'start-1', false)).toBe(false);
+	});
+
+	test('never relaunches a surface that answers', () => {
+		expect(relaunchDue(null, 'start-1', true)).toBe(false);
+		expect(relaunchDue('start-1', 'start-2', true)).toBe(false);
+	});
+});
+
 describe('relaunching a dead surface', () => {
 	const g = globalThis as unknown as { __codebayDocker?: Promise<unknown> };
 	const realFetch = globalThis.fetch;
@@ -76,7 +98,12 @@ describe('relaunching a dead surface', () => {
 		g.__codebayDocker = undefined;
 	});
 
-	/** `startedAt` is read on every inspect, so a test can restart the container between ticks. */
+	const containerId = `health-relaunch-${crypto.randomUUID()}`;
+
+	/**
+	 * `startedAt` is read on every inspect, so a test can restart the container between ticks. Every
+	 * other id reads as stopped, so rows other test files left in the shared DB never get a monitor.
+	 */
 	function fakeContainer(state: { startedAt: string }) {
 		const scripts: string[] = [];
 		const container = {
@@ -90,7 +117,10 @@ describe('relaunching a dead surface', () => {
 				};
 			}
 		};
-		g.__codebayDocker = Promise.resolve({ getContainer: () => container });
+		const stopped = { inspect: async () => ({ State: { Running: false } }) };
+		g.__codebayDocker = Promise.resolve({
+			getContainer: (id: string) => (id === containerId ? container : stopped)
+		});
 		return () => scripts.filter((s) => s.includes('code-server --bind-addr')).length;
 	}
 
@@ -105,7 +135,7 @@ describe('relaunching a dead surface', () => {
 			source_path: '/src',
 			workspace_path: '/ws',
 			host_port: 8001,
-			container_id: 'container-abc',
+			container_id: containerId,
 			remote_workspace_folder: '/workspace',
 			status: 'running',
 			error: null,

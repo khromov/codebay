@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Server } from 'bun';
 import { Mochi, sequence } from 'mochi-framework';
 import * as config from './lib/config.server.ts';
+import * as instances from './lib/instances.server.ts';
 import { basicAuth } from './lib/auth.server.ts';
 import { deleteInstanceRow, insertInstance } from './lib/db.server.ts';
 import { themeHandle } from './lib/theme.server.ts';
@@ -12,6 +13,7 @@ import { PROXY_PREFIX, proxyPathFor, proxyRoutes } from './lib/proxy.server.ts';
 
 // Pinned like auth.isolated.test.ts does, so a developer's exported password can't skew the gate.
 const realConfig = { ...config };
+const realInstances = { ...instances };
 function setPassword(password: string): void {
 	mock.module('./lib/config.server.ts', () => ({ ...realConfig, BASIC_AUTH_PASSWORD: password }));
 }
@@ -245,6 +247,54 @@ describe('minimal app', () => {
 			ws.close();
 			expect(upstreamSockets).toBe(1);
 			expect(upstreamHits.pop()).toBe('/stable-abc?reconnection=false');
+		});
+	});
+	describe('instance proxy to a surface that is down', () => {
+		const id = crypto.randomUUID();
+		let kicked = 0;
+
+		beforeAll(() => {
+			const closed = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+			const port = closed.port;
+			closed.stop(true);
+			insertInstance({
+				id,
+				name: 'proxy-down',
+				source_path: '/src',
+				workspace_path: '/tmp/proxy-down',
+				host_port: port,
+				container_id: 'container-proxy-down',
+				remote_workspace_folder: '/workspaces/proj',
+				status: 'running',
+				error: null,
+				created_at: Date.now(),
+				bridge_token: 'tok',
+				remote_user: 'node',
+				image_source: 'local',
+				avatar: null,
+				mode: 'ide',
+				terminal_split: 0,
+				config_migrated: 1
+			});
+			mock.module('./lib/instances.server.ts', () => ({
+				...realInstances,
+				triggerReconcile: () => {
+					kicked++;
+				}
+			}));
+		});
+
+		afterAll(() => {
+			mock.module('./lib/instances.server.ts', () => realInstances);
+			deleteInstanceRow(id);
+		});
+
+		// Only a reconcile starts a health monitor, and only a monitor relaunches a surface that a
+		// restart outside Codebay left down — so a direct `ide_url` visit has to ask for one.
+		test('answers 503 and kicks a reconcile', async () => {
+			const res = await fetch(`${base}${proxyPathFor(id)}`);
+			expect(res.status).toBe(503);
+			expect(kicked).toBe(1);
 		});
 	});
 });

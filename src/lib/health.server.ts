@@ -13,8 +13,8 @@ interface Monitor {
 	timer: ReturnType<typeof setTimeout>;
 	startedAt: number;
 	everAccessible: boolean;
-	/** The container start a relaunch was last attempted for, so each start gets exactly one. */
-	relaunchedFor: string | null;
+	/** The container start the last tick saw, so only a start not seen before can trigger a relaunch. */
+	lastStart: string | null;
 }
 
 // Pin to globalThis so dev-mode hot reload doesn't orphan the interval timers.
@@ -87,6 +87,18 @@ export function nextProbeDelay(
 	return waitingForFirstResponse && elapsedMs < FAST_WINDOW_MS ? FAST_REFRESH_MS : REFRESH_MS;
 }
 
+/**
+ * Only a container start this monitor hasn't seen yet may relaunch: a dead port right after one means
+ * postStartCommand never re-ran, while a probe blip mid-run must not clear the agent-run marker.
+ */
+export function relaunchDue(
+	lastStart: string | null,
+	since: string | null,
+	accessible: boolean
+): boolean {
+	return since !== lastStart && !accessible;
+}
+
 async function tick(row: InstanceRow, mon: Monitor): Promise<void> {
 	const { health: snapshot, since } = await check(row);
 	broadcastHealth(row.id, snapshot);
@@ -98,11 +110,10 @@ async function tick(row: InstanceRow, mon: Monitor): Promise<void> {
 	}
 	mon.snapshot = snapshot;
 	mon.everAccessible ||= snapshot.codeServerAccessible;
-	// A dead port on a live container means postStartCommand never re-ran (it only fires under
-	// `devcontainer up`). Keyed on the container's start, not the monitor's, so a restart between
-	// two ticks is caught too while a wedged container still gets one attempt rather than a loop.
-	if (!snapshot.codeServerAccessible && since !== mon.relaunchedFor) {
-		mon.relaunchedFor = since;
+	const due = relaunchDue(mon.lastStart, since, snapshot.codeServerAccessible);
+	// Comparing starts rather than watching for a stop also catches a `docker restart` between ticks.
+	mon.lastStart = since;
+	if (due) {
 		await relaunchSurface(row).catch(() => undefined);
 		if (monitors.get(row.id) !== mon) return;
 		void tick(row, mon);
@@ -121,7 +132,7 @@ function startHealthMonitor(row: InstanceRow): Monitor {
 		timer: setTimeout(() => undefined, 0),
 		startedAt: Date.now(),
 		everAccessible: false,
-		relaunchedFor: null
+		lastStart: null
 	};
 	monitors.set(row.id, mon);
 	// Seed a snapshot rather than making the UI wait a full interval; the tick self-reschedules.

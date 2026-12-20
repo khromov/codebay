@@ -1,6 +1,7 @@
 import { Mochi, type MochiApiEvent, type MochiRouteValue, type MochiWsData } from 'mochi-framework';
 import type { ServerWebSocket } from 'bun';
 import { getInstance } from './db.server.ts';
+import { triggerReconcile } from './instances.server.ts';
 
 export const PROXY_PREFIX = '/p';
 
@@ -77,6 +78,9 @@ async function proxyHttp(event: MochiApiEvent, port: number, rest: string): Prom
 		// Usually just the served surface not having bound its port yet; letting it escape would
 		// render a 500 stack trace inside the IDE iframe.
 		console.warn(`[proxy] upstream 127.0.0.1:${port}${rest} unreachable:`, (err as Error).message);
+		// A container started outside Codebay with no UI open has no health monitor to relaunch its
+		// surface (one only starts on a reconcile), so a direct `ide_url` visit must kick one.
+		triggerReconcile();
 		return new Response('The instance is not accepting connections yet', {
 			status: 503,
 			headers: { 'retry-after': '1', 'cache-control': 'no-store' }
