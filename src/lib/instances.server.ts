@@ -762,9 +762,11 @@ export async function listInstances(): Promise<Instance[]> {
 			branches.set(row.id, await readGitBranch(row.workspace_path));
 		})
 	);
-	// Reconcile is the only place that knows the current running set.
-	syncHealthMonitors(rows);
-	syncLogCapture(rows);
+	// Re-read rather than reuse `rows`: a list that predates a row turning running (another reconcile
+	// can finish in between) would stop the monitor that reconcile just started.
+	const current = allInstances();
+	syncHealthMonitors(current);
+	syncLogCapture(current);
 	// Distinguishes a forward that's live from one still pending a rebuild.
 	const openPorts = new Map<string, Set<number>>();
 	for (const { id, health } of currentHealthSnapshots()) {

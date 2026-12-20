@@ -15,6 +15,9 @@ interface Monitor {
 	everAccessible: boolean;
 	/** The container start the last tick saw, so only a start not seen before can trigger a relaunch. */
 	lastStart: string | null;
+	row: InstanceRow;
+	/** The probe in flight, so `probeNow` never runs a second one beside it. */
+	pending: Promise<void>;
 }
 
 // Pin to globalThis so dev-mode hot reload doesn't orphan the interval timers.
@@ -116,11 +119,10 @@ async function tick(row: InstanceRow, mon: Monitor): Promise<void> {
 	if (due) {
 		await relaunchSurface(row).catch(() => undefined);
 		if (monitors.get(row.id) !== mon) return;
-		void tick(row, mon);
-		return;
+		return tick(row, mon);
 	}
 	const delay = nextProbeDelay(snapshot, mon.everAccessible, Date.now() - mon.startedAt);
-	mon.timer = setTimeout(() => void tick(row, mon), delay);
+	mon.timer = setTimeout(() => void (mon.pending = tick(row, mon)), delay);
 }
 
 function startHealthMonitor(row: InstanceRow): Monitor {
@@ -132,12 +134,28 @@ function startHealthMonitor(row: InstanceRow): Monitor {
 		timer: setTimeout(() => undefined, 0),
 		startedAt: Date.now(),
 		everAccessible: false,
-		lastStart: null
+		lastStart: null,
+		row,
+		pending: Promise.resolve()
 	};
 	monitors.set(row.id, mon);
 	// Seed a snapshot rather than making the UI wait a full interval; the tick self-reschedules.
-	void tick(row, mon);
+	mon.pending = tick(row, mon);
 	return mon;
+}
+
+/** Runs the next probe now instead of on its timer, so tests can step a monitor without sleeping. */
+export async function probeNow(id: string): Promise<void> {
+	const mon = monitors.get(id);
+	if (!mon) return;
+	// Re-checked after each wait, so two callers take turns instead of forking a second chain.
+	for (let p = mon.pending; ; p = mon.pending) {
+		await p;
+		if (mon.pending === p) break;
+	}
+	if (monitors.get(id) !== mon) return;
+	clearTimeout(mon.timer);
+	await (mon.pending = tick(mon.row, mon));
 }
 
 export function stopHealthMonitor(id: string): void {

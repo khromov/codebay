@@ -2,12 +2,16 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { PassThrough } from 'node:stream';
 import { insertInstance, type InstanceRow } from './db.server.ts';
 import {
+	currentHealthSnapshots,
 	nextProbeDelay,
+	probeNow,
 	relaunchDue,
 	stopHealthMonitor,
 	surfaceAccessible,
 	syncHealthMonitors
 } from './health.server.ts';
+import { listInstances } from './instances.server.ts';
+import { stopLogCapture } from './log-capture.server.ts';
 import type { InstanceHealth } from '../types.ts';
 
 function health(overrides: Partial<InstanceHealth>): InstanceHealth {
@@ -94,17 +98,20 @@ describe('relaunching a dead surface', () => {
 
 	afterEach(() => {
 		stopHealthMonitor(row.id);
+		stopLogCapture(row.id);
 		globalThis.fetch = realFetch;
 		g.__codebayDocker = undefined;
 	});
 
-	const containerId = `health-relaunch-${crypto.randomUUID()}`;
+	let containerId: string;
+	const gatedId = `health-gated-${crypto.randomUUID()}`;
 
 	/**
 	 * `startedAt` is read on every inspect, so a test can restart the container between ticks. Every
-	 * other id reads as stopped, so rows other test files left in the shared DB never get a monitor.
+	 * other id reads as stopped, so rows left in the shared DB, earlier tests' included, never get a monitor.
 	 */
-	function fakeContainer(state: { startedAt: string }) {
+	function fakeContainer(state: { startedAt: string; gate?: Promise<void> }) {
+		containerId = `health-relaunch-${crypto.randomUUID()}`;
 		const scripts: string[] = [];
 		const container = {
 			inspect: async () => ({ State: { Running: true, StartedAt: state.startedAt } }),
@@ -118,18 +125,21 @@ describe('relaunching a dead surface', () => {
 			}
 		};
 		const stopped = { inspect: async () => ({ State: { Running: false } }) };
+		const gated = {
+			inspect: async () => {
+				await state.gate;
+				return { State: { Running: false } };
+			}
+		};
 		g.__codebayDocker = Promise.resolve({
-			getContainer: (id: string) => (id === containerId ? container : stopped)
+			getContainer: (id: string) =>
+				id === containerId ? container : id === gatedId ? gated : stopped
 		});
 		return () => scripts.filter((s) => s.includes('code-server --bind-addr')).length;
 	}
 
-	function monitor(surfaceUp: boolean): void {
-		globalThis.fetch = (async () => {
-			if (!surfaceUp) throw new Error('ECONNREFUSED');
-			return new Response('ok');
-		}) as unknown as typeof fetch;
-		row = {
+	function instanceRow(overrides: Partial<InstanceRow> = {}): InstanceRow {
+		return {
 			id: `health-relaunch-${crypto.randomUUID()}`,
 			name: 'health-relaunch',
 			source_path: '/src',
@@ -146,36 +156,68 @@ describe('relaunching a dead surface', () => {
 			avatar: null,
 			mode: 'ide',
 			terminal_split: 0,
-			config_migrated: 1
+			config_migrated: 1,
+			...overrides
 		};
-		insertInstance(row);
-		syncHealthMonitors([row]);
 	}
 
-	async function eventually(done: () => boolean, ms = 3000): Promise<void> {
-		const deadline = Date.now() + ms;
-		while (!done() && Date.now() < deadline) await Bun.sleep(10);
-		expect(done()).toBe(true);
+	function stubSurface(up: boolean): void {
+		globalThis.fetch = (async () => {
+			if (!up) throw new Error('ECONNREFUSED');
+			return new Response('ok');
+		}) as unknown as typeof fetch;
+	}
+
+	/** Resolves once the seed probe, and any relaunch it set off, has finished. */
+	async function monitor(surfaceUp: boolean): Promise<void> {
+		stubSurface(surfaceUp);
+		row = instanceRow();
+		insertInstance(row);
+		syncHealthMonitors([row]);
+		await probeNow(row.id);
 	}
 
 	test('relaunches once per container start, including a restart no tick saw', async () => {
 		const state = { startedAt: '2026-01-01T00:00:00Z' };
 		const relaunches = fakeContainer(state);
-		monitor(false);
-		await eventually(() => relaunches() === 1);
-		// The re-probe right after the relaunch still finds it down, but this start already had its try.
-		await Bun.sleep(200);
+		await monitor(false);
+		expect(relaunches()).toBe(1);
+
+		// Still down a probe later, but this start already had its try.
+		await probeNow(row.id);
 		expect(relaunches()).toBe(1);
 
 		// A `docker restart` between two ticks: the container never looked stopped, only newer.
 		state.startedAt = '2026-01-01T00:05:00Z';
-		await eventually(() => relaunches() === 2);
+		await probeNow(row.id);
+		expect(relaunches()).toBe(2);
 	});
 
 	test('leaves a surface that answers alone', async () => {
 		const relaunches = fakeContainer({ startedAt: '2026-01-01T00:00:00Z' });
-		monitor(true);
-		await Bun.sleep(200);
+		await monitor(true);
 		expect(relaunches()).toBe(0);
+	});
+
+	test('a reconcile that read the rows before an instance turned running keeps its monitor', async () => {
+		let open!: () => void;
+		const state = {
+			startedAt: '2026-01-01T00:00:00Z',
+			gate: new Promise<void>((resolve) => (open = resolve))
+		};
+		const relaunches = fakeContainer(state);
+		// Parks the reconcile on its inspect, after it has read the rows.
+		insertInstance(
+			instanceRow({ id: `health-gated-${crypto.randomUUID()}`, container_id: gatedId })
+		);
+		const stale = listInstances();
+		await monitor(false);
+
+		open();
+		await stale;
+		await probeNow(row.id);
+		// Stopping it would have reset the start it last saw, and the restarted monitor would relaunch again.
+		expect(relaunches()).toBe(1);
+		expect(currentHealthSnapshots().some((s) => s.id === row.id)).toBe(true);
 	});
 });
