@@ -46,7 +46,6 @@ import {
 	stopContainer
 } from './docker.server.ts';
 import {
-	AGENT_RUN_MARKER,
 	copyWorkspace,
 	devcontainerCliAvailable,
 	devcontainerUp,
@@ -71,12 +70,19 @@ import {
 } from '../container-injections/custom-env-vars.ts';
 import {
 	currentHealthSnapshots,
+	relaunchForStart,
 	stopHealthMonitor,
 	surfaceAccessible,
 	syncHealthMonitors
 } from './health.server.ts';
 import { runCapturePass, stopLogCapture, syncLogCapture } from './log-capture.server.ts';
-import { currentRunSummaries, runSummary, setRunChangeHook, stopRun } from './agent-runs.server.ts';
+import {
+	CLEAR_STALE_RUN_MARKER,
+	currentRunSummaries,
+	runSummary,
+	setRunChangeHook,
+	stopRun
+} from './agent-runs.server.ts';
 import { isHostPortBindable, pickBindablePort } from './ports.server.ts';
 import { pickAvatar, pickUniqueAvatar } from '../avatars/pick.server.ts';
 import { uploadEnabled } from './uploads.server.ts';
@@ -170,7 +176,7 @@ export function redactSecrets(text: string): string {
 	return text;
 }
 
-function appendLog(id: string, chunk: string): void {
+export function appendLog(id: string, chunk: string): void {
 	chunk = redactSecrets(chunk);
 	const state = live(id);
 	state.logs.push(chunk);
@@ -484,7 +490,7 @@ async function seedDeclaredPorts(row: InstanceRow): Promise<void> {
 	}
 }
 
-const surfaceLabel = (mode: InstanceMode) =>
+export const surfaceLabel = (mode: InstanceMode) =>
 	mode === 'terminal' ? 'ttyd terminal' : 'code-server';
 
 /**
@@ -545,7 +551,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		// and it has to be mounted *after* the drain above, or a rebuild would restore a stale mirror.
 		const mirrorDir = claudeMirrorDir(row.id);
 		mkdirSync(mirrorDir, { recursive: true });
-		const { imageSource, configPath, overrideConfigPath } = await writeOverrideConfig(
+		const { imageSource, configPath, overrideConfigPath, notes } = await writeOverrideConfig(
 			row.workspace_path,
 			row.host_port,
 			forwards,
@@ -556,6 +562,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 			mirrorDir
 		);
 		updateInstance(row.id, { image_source: imageSource });
+		for (const note of notes) appendLog(row.id, `${note}\n`);
 
 		const noCache = opts.noCache || getOption('disable_build_cache') === '1';
 		if (noCache) appendLog(row.id, `Building without cache (--build-no-cache)\n`);
@@ -635,7 +642,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		// postStartCommand ran before the injections above, and its launcher bails when the binary
 		// is missing — so a container whose build-time ttyd install failed got it too late to be
 		// started. No-ops (one accessibility probe) whenever postStart already brought the port up.
-		await relaunchSurface(row);
+		await relaunchForStart(row);
 
 		// Everything the instance needs is in place, so open it to the user: this is what lights up
 		// Open IDE/terminal, the proxy, and the health and log-capture monitors.
@@ -745,7 +752,13 @@ export async function listInstances(): Promise<Instance[]> {
 			if (!row.container_id || !reconcilesFromDocker(row, inFlight)) return;
 			const running = await isRunning(row.container_id);
 			const next: InstanceStatus = running ? 'running' : 'stopped';
-			if (next !== row.status) {
+			// Re-read, since a rebuild may have claimed the row during the inspect and its `creating` must win.
+			const fresh = getInstance(row.id);
+			if (
+				next !== row.status &&
+				fresh?.status === row.status &&
+				fresh.container_id === row.container_id
+			) {
 				// Only reachable for a `creating` row whose boot died with the manager, and its
 				// injections will never finish — so stop the container-side launcher waiting on them.
 				if (row.status === 'creating') {
@@ -762,9 +775,11 @@ export async function listInstances(): Promise<Instance[]> {
 			branches.set(row.id, await readGitBranch(row.workspace_path));
 		})
 	);
-	// Reconcile is the only place that knows the current running set.
-	syncHealthMonitors(rows);
-	syncLogCapture(rows);
+	// Re-read rather than reuse `rows`: a list that predates a row turning running (another reconcile
+	// can finish in between) would stop the monitor that reconcile just started.
+	const current = allInstances();
+	syncHealthMonitors(current);
+	syncLogCapture(current);
 	// Distinguishes a forward that's live from one still pending a rebuild.
 	const openPorts = new Map<string, Set<number>>();
 	for (const { id, health } of currentHealthSnapshots()) {
@@ -785,7 +800,7 @@ export async function listInstances(): Promise<Instance[]> {
 		});
 		forwards.set(f.instance_id, list);
 	}
-	return rows.map((row) => ({
+	return current.map((row) => ({
 		...sanitizeInstance(row),
 		// Resolve legacy null rows to their hashed sprite here so the client only sees an
 		// unresolvable name when a persisted sprite was actually removed from the catalog.
@@ -893,26 +908,43 @@ function quote(value: string): string {
 	return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+/** Long enough for the blocking extension-install option, which runs inside the launcher. */
+const RELAUNCH_TIMEOUT_MS = 10 * 60_000;
+
+/** Printed by a crash relaunch that found the surface hung rather than gone. */
+const PORT_HELD = 'codebay-port-held';
+
 /**
- * `postStartCommand` is a devcontainer-CLI lifecycle hook, not a container entrypoint, so a plain
- * `docker start` never re-runs it and the ttyd daemon it backgrounded is gone. IDE mode only
- * survives because the code-server feature ships an entrypoint of its own; ttyd has no equivalent.
- * Both launchers are guarded by a probe of their own port, so re-running one against a healthy
- * container is a no-op.
+ * A plain `docker start` never re-runs `postStartCommand` and neither surface has an entrypoint of
+ * its own, so this is what brings either back. `failed` means the launcher never ran, so a caller
+ * knows a retry can't start a second copy beside one still installing.
  */
-export async function relaunchSurface(row: InstanceRow): Promise<void> {
-	if (!row.container_id) return;
+export async function relaunchSurface(
+	row: InstanceRow,
+	opts: { onlyIfDown?: boolean } = {}
+): Promise<'up' | 'ran' | 'failed'> {
+	if (!row.container_id) return 'failed';
+	const up = await surfaceAccessible(row.host_port);
+	if (opts.onlyIfDown && up) return 'up';
 
 	// No run survives a container restart, but its marker does when the container was stopped out
 	// from under it — left in place, every launcher would keep opening a plain shell instead of Claude.
-	const steps: string[] = [`rm -f "$HOME/${AGENT_RUN_MARKER}"`];
+	const steps: string[] = [CLEAR_STALE_RUN_MARKER];
 	// The folderOpen task's run-once gate is meant to span one container run, but the marker file
 	// outlives it — left in place, a restarted IDE container never reopens the Claude terminal.
-	if (row.mode !== 'terminal') steps.push(`rm -f "$HOME/${TERMINAL_LAUNCHED_MARKER}"`);
-	// code-server comes back on its own (its feature ships a container entrypoint), so only launch
-	// a surface that is actually down rather than racing the entrypoint for the port.
-	if (!(await surfaceAccessible(row.host_port))) steps.push(launchCommandFor(row.mode));
-	if (!steps.length) return;
+	const marker = row.mode === 'terminal' ? [] : [`rm -f "$HOME/${TERMINAL_LAUNCHED_MARKER}"`];
+	if (opts.onlyIfDown) {
+		// A hung surface still holds its port and its terminals are alive, so it keeps its marker too.
+		const port = row.mode === 'terminal' ? TTYD_PORT : CODE_SERVER_PORT;
+		const relaunch = [...marker, launchCommandFor(row.mode)].join('; ');
+		steps.push(
+			`if (exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null; then echo ${PORT_HELD}; else ${relaunch}; fi`
+		);
+	} else {
+		steps.push(...marker);
+		// Only launch a surface that is actually down, so a healthy one never gets a second daemon.
+		if (!up) steps.push(launchCommandFor(row.mode));
+	}
 
 	// Both launchers resolve paths off `$PWD`, which under postStartCommand is the workspace
 	// folder; an exec only inherits the image's WorkingDir, so re-establish it explicitly.
@@ -921,11 +953,19 @@ export async function relaunchSurface(row: InstanceRow): Promise<void> {
 		: '';
 	const res = await execInContainer(
 		{ containerId: row.container_id, remoteUser: row.remote_user },
-		{ script: cd + steps.join('; ') }
+		{ script: cd + steps.join('; '), timeoutMs: RELAUNCH_TIMEOUT_MS, capture: opts.onlyIfDown }
 	);
 	if (!res.ok) {
 		appendLog(row.id, `⚠ Could not relaunch ${surfaceLabel(row.mode)}: ${res.error}\n`);
 	}
+	if (res.stdout.includes(PORT_HELD)) {
+		appendLog(
+			row.id,
+			`⚠ ${surfaceLabel(row.mode)} isn't answering but still holds its port, so it was left running\n`
+		);
+	}
+	if (up) return 'up';
+	return res.ok || res.timedOut === true ? 'ran' : 'failed';
 }
 
 export async function startInstance(id: string): Promise<InstanceRow> {
@@ -934,7 +974,7 @@ export async function startInstance(id: string): Promise<InstanceRow> {
 	if (!row.container_id) throw new Error('Instance has no container yet');
 	const ok = await startContainer(row.container_id);
 	// Awaited so the first health tick after the reconcile below already sees a listening port.
-	if (ok) await relaunchSurface(row);
+	if (ok) await relaunchForStart(row);
 	updateInstance(id, {
 		status: ok ? 'running' : 'error',
 		error: ok ? null : 'Failed to start container'

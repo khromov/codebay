@@ -151,8 +151,8 @@ describe('relaunchSurface', () => {
 	test('clears the IDE run-once marker even when code-server is already back up', async () => {
 		stubSurface(true);
 		const calls = fakeDocker();
-		// The code-server feature's entrypoint restarts the daemon on its own, but the marker
-		// still has to go or the folderOpen Claude terminal never reopens.
+		// Even when something already brought code-server back, the marker still has to go or
+		// the folderOpen Claude terminal never reopens.
 		await relaunchSurface(seed({ mode: 'ide' }));
 
 		expect(calls.execs).toHaveLength(1);

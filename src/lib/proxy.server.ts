@@ -1,6 +1,8 @@
 import { Mochi, type MochiApiEvent, type MochiRouteValue, type MochiWsData } from 'mochi-framework';
 import type { ServerWebSocket } from 'bun';
 import { getInstance } from './db.server.ts';
+import { triggerReconcile } from './instances.server.ts';
+import { hasHealthMonitor } from './health.server.ts';
 
 export const PROXY_PREFIX = '/p';
 
@@ -15,8 +17,29 @@ export function proxyPathFor(id: string): string {
 /** Null unless the instance is running, since a stopped container publishes nothing. */
 function upstreamPort(id: string): number | null {
 	const row = getInstance(id);
-	if (!row || row.status !== 'running') return null;
+	if (!row || row.status !== 'running') {
+		// A container started outside Codebay reads as stopped until a reconcile sees it running.
+		if (row?.status === 'stopped') kickReconcile(id);
+		return null;
+	}
 	return row.host_port;
+}
+
+// Anyone who can reach the proxy can send these, so each instance gets at most one per gap.
+const KICK_GAP_MS = 5000;
+const lastKick = new Map<string, number>();
+
+/**
+ * Only a reconcile starts the health monitor that relaunches a surface after a start Codebay didn't
+ * perform, so a request that finds one down kicks it — unless a monitor is already watching.
+ */
+function kickReconcile(id: string): void {
+	if (hasHealthMonitor(id)) return;
+	const now = Date.now();
+	if (now - (lastKick.get(id) ?? 0) < KICK_GAP_MS) return;
+	for (const [key, at] of lastKick) if (now - at >= KICK_GAP_MS) lastKick.delete(key);
+	lastKick.set(id, now);
+	triggerReconcile();
 }
 
 /** Bun's wildcard routes expose `:id` but not the `*` capture, so strip the prefix by hand. */
@@ -46,6 +69,7 @@ function safeClose(
 }
 
 interface RelayState {
+	id: string;
 	upstreamWsUrl: string;
 	client?: WebSocket;
 	/** Frames received from the browser before the upstream socket is open. */
@@ -54,7 +78,12 @@ interface RelayState {
 	subprotocols?: string[];
 }
 
-async function proxyHttp(event: MochiApiEvent, port: number, rest: string): Promise<Response> {
+async function proxyHttp(
+	event: MochiApiEvent,
+	id: string,
+	port: number,
+	rest: string
+): Promise<Response> {
 	const headers = new Headers(event.request.headers);
 	headers.set('host', `127.0.0.1:${port}`);
 	headers.delete('accept-encoding'); // ask for an unencoded body so we can stream it verbatim
@@ -77,6 +106,7 @@ async function proxyHttp(event: MochiApiEvent, port: number, rest: string): Prom
 		// Usually just the served surface not having bound its port yet; letting it escape would
 		// render a 500 stack trace inside the IDE iframe.
 		console.warn(`[proxy] upstream 127.0.0.1:${port}${rest} unreachable:`, (err as Error).message);
+		kickReconcile(id);
 		return new Response('The instance is not accepting connections yet', {
 			status: 503,
 			headers: { 'retry-after': '1', 'cache-control': 'no-store' }
@@ -94,7 +124,7 @@ async function proxyHttp(event: MochiApiEvent, port: number, rest: string): Prom
 	});
 }
 
-function proxyUpgrade(event: MochiApiEvent, port: number, rest: string): Response {
+function proxyUpgrade(event: MochiApiEvent, id: string, port: number, rest: string): Response {
 	const requested = event.request.headers.get('sec-websocket-protocol');
 	const subprotocols = requested
 		? requested
@@ -107,6 +137,7 @@ function proxyUpgrade(event: MochiApiEvent, port: number, rest: string): Respons
 		__mochiOpenedAt: performance.now(),
 		__mochiPath: event.url.pathname,
 		user: {
+			id,
 			upstreamWsUrl: `ws://127.0.0.1:${port}${rest}${event.url.search}`,
 			pending: [],
 			subprotocols
@@ -152,9 +183,9 @@ export const proxyRoutes: Record<string, MochiRouteValue> = {
 
 		// An upgrade is a GET carrying `Upgrade: websocket`, so Bun routes it here too.
 		if (event.request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-			return proxyUpgrade(event, port, rest);
+			return proxyUpgrade(event, id, port, rest);
 		}
-		return proxyHttp(event, port, rest);
+		return proxyHttp(event, id, port, rest);
 	}),
 
 	// `upgrade: () => false` rejects anyone who navigates to the sentinel directly.
@@ -180,7 +211,11 @@ export const proxyRoutes: Record<string, MochiRouteValue> = {
 				}
 			};
 			client.onclose = (e) => safeClose(ws, e.code, e.reason);
-			client.onerror = () => safeClose(ws, 1011, 'upstream error');
+			client.onerror = () => {
+				// code-server's own reconnect loop is often the only traffic a dead surface sees.
+				kickReconcile(state.id);
+				safeClose(ws, 1011, 'upstream error');
+			};
 		},
 		message(ws: ServerWebSocket<MochiWsData<RelayState>>, message) {
 			const state = ws.data.user;

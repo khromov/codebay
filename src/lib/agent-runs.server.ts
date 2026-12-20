@@ -220,6 +220,16 @@ const ALIVE_CHECK = (runId: string): string =>
 	`alive=0; if [ -n "$pg" ]; then c=$(tr '\\0' ' ' < "/proc/$pg/cmdline" 2>/dev/null); ` +
 	`case "$c" in *${runId}*) alive=1 ;; esac; fi; `;
 
+/**
+ * Clears the agent-run marker unless a run that owns it is still alive, by the same identity check as
+ * ALIVE_CHECK — a relaunch can't tell a container restart (every run dead) from a probe that merely failed.
+ */
+export const CLEAR_STALE_RUN_MARKER =
+	`${HOME_PRELUDE}live=; for f in "$h"/.codebay/runs/*/pgid; do ` +
+	`p=$(tr -dc '0-9' < "$f" 2>/dev/null); [ -n "$p" ] || continue; ` +
+	`case "$(tr '\\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in *"\${f%/pgid}/run.sh"*) live=1; break ;; esac; ` +
+	`done; [ -n "$live" ] || rm -f "$HOME/${AGENT_RUN_MARKER}"`;
+
 function stopScript(runId: string, signal: 'INT' | 'TERM' | 'KILL'): string {
 	const d = runDirExpr(runId);
 	return (
