@@ -506,7 +506,9 @@
 					<!-- Two distinct waits: the health probe is unbounded and gets the override, the
 					     iframe's own `load` is bounded and gets a plain loader. The terminal has no
 					     `load` event, so once it's mountable its own "connecting…" covers the gap. -->
-					{#if !mountable(inst.id)}
+					{#if crashLooping.has(inst.id)}
+						<!-- The notice below says why; a loader would promise a surface that isn't coming. -->
+					{:else if !mountable(inst.id)}
 						<IdeLoader
 							mode={inst.mode}
 							stalledAfterMs={STALLED_AFTER_MS}
