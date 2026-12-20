@@ -894,10 +894,8 @@ function quote(value: string): string {
 }
 
 /**
- * `postStartCommand` is a devcontainer-CLI lifecycle hook, not a container entrypoint, so a plain
- * `docker start` never re-runs it and the surface it backgrounded is gone. Neither surface has an
- * entrypoint of its own (code-server's upstream one blocked every feature entrypoint after it), so
- * this is what brings either back. Both launchers are guarded by a probe of their own port, so
+ * A plain `docker start` never re-runs `postStartCommand` and neither surface has an entrypoint of
+ * its own, so this is what brings either back. Both launchers probe their own port first, so
  * re-running one against a healthy container is a no-op.
  */
 export async function relaunchSurface(row: InstanceRow): Promise<void> {
