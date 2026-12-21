@@ -3,9 +3,10 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { GITHUB_TOKEN } from '../lib/config.server.ts';
-import { getOption } from '../lib/db.server.ts';
+import { getOption, type InstanceRow } from '../lib/db.server.ts';
 import { checkPresence, execInContainer } from '../lib/exec.server.ts';
 import { spawnCapture } from '../lib/spawn.server.ts';
+import { parseRepoUrl } from '../lib/repo-url.ts';
 import type { ContainerTarget, Injection } from '../lib/injections.server.ts';
 
 /** The only host the Settings and env-var overrides apply to; Enterprise hosts come from `gh`. */
@@ -90,10 +91,35 @@ async function readGhHostMeta(host: string): Promise<{ user?: string; gitProtoco
 	return { user, gitProtocol };
 }
 
+export const GH_EXTRA_HOSTS_KEY = 'github_extra_hosts';
+
+export const GH_HOSTNAME = /^[a-z0-9.-]+$/;
+
+/** Comma- or space-separated, lowercased and deduped; validating each entry is the caller's job. */
+export function parseGhExtraHosts(raw: string | null): string[] {
+	return [
+		...new Set(
+			(raw ?? '')
+				.toLowerCase()
+				.split(/[\s,]+/)
+				.filter(Boolean)
+		)
+	];
+}
+
+/** A sandbox built from an untrusted repo must not hold the operator's tokens for unrelated hosts. */
+function ghHostsFor(instance: InstanceRow): Set<string> {
+	const cloned = parseRepoUrl(instance.source_path)?.host.toLowerCase();
+	const extra = parseGhExtraHosts(getOption(GH_EXTRA_HOSTS_KEY));
+	return new Set([GH_HOST, ...(cloned ? [cloned] : []), ...extra]);
+}
+
 /** `github.com` is included unconditionally so the manual/env override works with no `gh` setup. */
-async function readAllGhCredentials(): Promise<GhCredentials[]> {
+async function readAllGhCredentials(scope?: Set<string>): Promise<GhCredentials[]> {
 	const configured = await readGhHosts();
-	const hosts = [...new Set([GH_HOST, ...configured])];
+	const hosts = [...new Set([GH_HOST, ...configured])].filter(
+		(h) => !scope || scope.has(h.toLowerCase())
+	);
 	const creds = await Promise.all(
 		hosts.map(async (host): Promise<GhCredentials | null> => {
 			const found = await readGhToken(host);
@@ -153,7 +179,15 @@ export const githubCredentials: Injection = {
 	},
 
 	async apply(target, log) {
-		const credsList = await readAllGhCredentials();
+		const scope = ghHostsFor(target.instance);
+		const skipped = (await readGhHosts()).filter((h) => !scope.has(h.toLowerCase()));
+		if (skipped.length) {
+			log(
+				`Not sharing GitHub CLI credentials for ${skipped.join(', ')} — add a host under ` +
+					'Settings → GitHub hosts to share it with every sandbox\n'
+			);
+		}
+		const credsList = await readAllGhCredentials(scope);
 		if (!credsList.length) {
 			log('⚠ No GitHub CLI credentials found on host; skipped gh injection\n');
 			return;

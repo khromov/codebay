@@ -27,6 +27,8 @@ The UI opens at `http://localhost:6969`. State (SQLite DB + per-instance workspa
 - `CODEBAY_GITHUB_TOKEN` — GitHub token to inject instead of reading `gh auth token` from the host
 - `DISABLE_OPEN_BROWSER=1` — skip opening the browser on startup
 
+Each instance only gets your GitHub CLI tokens for github.com and the host it was cloned from. To share another `gh`-logged-in host (e.g. a GitHub Enterprise server) with every instance, list it under Settings → **GitHub hosts**.
+
 ## MCP server
 
 Codebay can expose itself to other AI agents over [MCP](https://modelcontextprotocol.io), so an agent
