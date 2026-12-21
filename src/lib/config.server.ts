@@ -90,7 +90,7 @@ export const PUBLISH_HOST = HOST === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1';
 
 export const PORT = Number(process.env.PORT) || 6969;
 
-/** Mochi's CSRF origin check compares against these; override when behind a proxy. */
+/** Mochi's and `basicAuth`'s CSRF origin checks compare against these; override when behind a proxy. */
 export const PUBLIC_ORIGIN = process.env.PUBLIC_ORIGIN?.trim() || `http://localhost:${PORT}`;
 export const TRUSTED_ORIGINS = (process.env.TRUSTED_ORIGINS || '')
 	.split(',')

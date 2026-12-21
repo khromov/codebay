@@ -71,7 +71,7 @@ import {
 	DEFAULT_IMAGE,
 	PUBLIC_ORIGIN
 } from './lib/config.server.ts';
-import { wsUpgradeAllowed } from './lib/auth.server.ts';
+import { hasCsrfHeader, wsUpgradeAllowed } from './lib/auth.server.ts';
 import {
 	MCP_PATH,
 	getMcpToken,
@@ -568,7 +568,10 @@ export const routes: Record<string, MochiRouteValue> = {
 		}
 	}),
 
-	'/api/browse': Mochi.api(async ({ url }) => {
+	// Lists any host folder and persists it, so it needs the header a cross-site `<img>` can't send.
+	'/api/browse': Mochi.api(async ({ method, request, url }) => {
+		if (method !== 'GET') return apiError(405, 'Method Not Allowed');
+		if (!hasCsrfHeader(request)) return apiError(403, 'Forbidden');
 		try {
 			return json(await browse(url.searchParams.get('path') ?? undefined));
 		} catch (err) {

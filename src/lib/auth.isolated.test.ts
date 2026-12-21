@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from 'bun:test';
 import type { MochiEvent, MochiResolveFn } from 'mochi-framework';
 import * as config from './config.server.ts';
 import { basicAuth, wsUpgradeAllowed } from './auth.server.ts';
@@ -15,8 +15,11 @@ const PASSWORD = 'hunter2';
  * why re-mocking works on the already-imported module above.
  */
 const realConfig = { ...config };
+function setConfig(overrides: Partial<typeof realConfig>): void {
+	mock.module('./config.server.ts', () => ({ ...realConfig, ...overrides }));
+}
 function setPassword(password: string): void {
-	mock.module('./config.server.ts', () => ({ ...realConfig, BASIC_AUTH_PASSWORD: password }));
+	setConfig({ BASIC_AUTH_PASSWORD: password });
 }
 
 interface ReqOpts {
@@ -28,6 +31,8 @@ interface ReqOpts {
 	username?: string;
 	upgrade?: boolean;
 	csrf?: boolean;
+	/** The browser's `Sec-Fetch-Site`; omitted means no header. */
+	fetchSite?: string;
 }
 
 function request(path: string, o: ReqOpts = {}): Request {
@@ -41,6 +46,7 @@ function request(path: string, o: ReqOpts = {}): Request {
 		headers.set('connection', 'Upgrade');
 	}
 	if (o.csrf) headers.set('x-codebay-request', '1');
+	if (o.fetchSite) headers.set('sec-fetch-site', o.fetchSite);
 	return new Request(`http://${HOST}${path}`, { method: o.method ?? 'GET', headers });
 }
 
@@ -138,6 +144,112 @@ describe('auth gate with no password (the local-dev default)', () => {
 	});
 });
 
+// Page form actions live outside /api/ and work without JS, so they can't carry the CSRF header,
+// and Mochi's own origin check only warns under MODE=development — the gate has to hold here.
+describe('page form actions with no password', () => {
+	const warn = spyOn(console, 'warn').mockImplementation(() => {});
+	beforeAll(() => setPassword(''));
+	afterAll(() => warn.mockRestore());
+
+	const SHUTDOWN = '/settings?/shutdown';
+	const RESTART = '/instances/term1?/restart';
+
+	test('a cross-site form POST to a settings action is refused, with a warning', async () => {
+		warn.mockClear();
+		const { status, resolved, res } = await run(
+			request(SHUTDOWN, { method: 'POST', origin: 'https://evil.com' })
+		);
+		expect(status).toBe(403);
+		expect(resolved).toBe(false);
+		expect(await res.text()).toBe('Cross-site POST form submissions are forbidden');
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(String(warn.mock.calls[0]?.[0])).toContain('PUBLIC_ORIGIN');
+	});
+
+	test('a cross-site form POST to an instance action is refused', async () => {
+		const { status, resolved } = await run(
+			request(RESTART, { method: 'POST', origin: 'https://evil.com' })
+		);
+		expect(status).toBe(403);
+		expect(resolved).toBe(false);
+	});
+
+	test('an opaque `Origin: null` form POST is refused', async () => {
+		const { status, resolved } = await run(request(SHUTDOWN, { method: 'POST', origin: 'null' }));
+		expect(status).toBe(403);
+		expect(resolved).toBe(false);
+	});
+
+	test('the same host on a different port is refused', async () => {
+		const { status, resolved } = await run(
+			request(SHUTDOWN, { method: 'POST', origin: `http://${HOST}:1234` })
+		);
+		expect(status).toBe(403);
+		expect(resolved).toBe(false);
+	});
+
+	test('a same-origin no-JS form POST still works without the header', async () => {
+		const { resolved } = await run(request(SHUTDOWN, { method: 'POST', origin: ORIGIN }));
+		expect(resolved).toBe(true);
+	});
+
+	describe('behind a reverse proxy that rewrites Host', () => {
+		afterAll(() => setPassword(''));
+
+		test('PUBLIC_ORIGIN is accepted', async () => {
+			setConfig({ BASIC_AUTH_PASSWORD: '', PUBLIC_ORIGIN: 'https://codebay.example.com' });
+			const { resolved } = await run(
+				request(SHUTDOWN, { method: 'POST', origin: 'https://codebay.example.com' })
+			);
+			expect(resolved).toBe(true);
+		});
+
+		test('a TRUSTED_ORIGINS entry is accepted', async () => {
+			setConfig({ BASIC_AUTH_PASSWORD: '', TRUSTED_ORIGINS: ['http://192.168.1.50:6969'] });
+			const { resolved } = await run(
+				request(SHUTDOWN, { method: 'POST', origin: 'http://192.168.1.50:6969' })
+			);
+			expect(resolved).toBe(true);
+		});
+
+		// `new URL()` gives both of these the opaque origin "null", which must not compare equal.
+		test('a scheme-less TRUSTED_ORIGINS typo does not admit extension origins', async () => {
+			setConfig({ BASIC_AUTH_PASSWORD: '', TRUSTED_ORIGINS: ['codebay.local:6969'] });
+			const { status, resolved } = await run(
+				request(SHUTDOWN, { method: 'POST', origin: 'chrome-extension://abcdef' })
+			);
+			expect(status).toBe(403);
+			expect(resolved).toBe(false);
+		});
+	});
+
+	test('a POST with no Origin (non-browser client) still works', async () => {
+		const { resolved } = await run(request(SHUTDOWN, { method: 'POST' }));
+		expect(resolved).toBe(true);
+	});
+
+	test('a POST with no Origin that the browser marks cross-site is refused', async () => {
+		const { status, resolved } = await run(
+			request(SHUTDOWN, { method: 'POST', fetchSite: 'cross-site' })
+		);
+		expect(status).toBe(403);
+		expect(resolved).toBe(false);
+	});
+
+	test('a POST with no Origin that the browser marks same-site is refused', async () => {
+		const { status, resolved } = await run(
+			request(SHUTDOWN, { method: 'POST', fetchSite: 'same-site' })
+		);
+		expect(status).toBe(403);
+		expect(resolved).toBe(false);
+	});
+
+	test('a cross-site page GET is untouched', async () => {
+		const { resolved } = await run(request('/settings', { origin: 'https://evil.com' }));
+		expect(resolved).toBe(true);
+	});
+});
+
 describe('auth gate with a password set', () => {
 	beforeAll(() => setPassword(PASSWORD));
 
@@ -200,6 +312,19 @@ describe('auth gate with a password set', () => {
 				request('/api/stream', { origin: ORIGIN, upgrade: true, password: PASSWORD })
 			)
 		).toBe(true);
+	});
+
+	// Browsers attach cached Basic credentials to cross-site POSTs, so the password is no defence.
+	test('a cross-site form action is refused even with valid credentials', async () => {
+		const { status, resolved } = await run(
+			request('/settings?/shutdown', {
+				method: 'POST',
+				origin: 'https://evil.com',
+				password: PASSWORD
+			})
+		);
+		expect(status).toBe(403);
+		expect(resolved).toBe(false);
 	});
 
 	test('the container bridge stays reachable without the app password', async () => {
