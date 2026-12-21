@@ -3,3 +3,5 @@ node_modules
 *.tsbuildinfo
 .codebay
 .test-data
+.env
+.env.*
