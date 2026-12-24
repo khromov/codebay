@@ -1,0 +1,15 @@
+{
+  "tags": [
+    "bun",
+    "docker",
+    "github-actions",
+    "node"
+  ],
+  "sentinels": [
+    "Dockerfile",
+    "bun.lock",
+    "package.json"
+  ],
+  "detectedAt": "2026-11-26T04:57:21.022Z",
+  "rootPath": "/Users/k/Documents/GitHub/devcontainers-manager"
+}
