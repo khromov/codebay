@@ -35,7 +35,18 @@ function escapes(rel: string): boolean {
 }
 
 function resolveInside(workspaceDir: string, path: string): string {
-	const real = realpathSync(path);
+	let real: string;
+	try {
+		real = realpathSync(path);
+	} catch (err) {
+		// A dangling or looping link can't be shown to stay inside, where a missing path is just missing.
+		if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+			throw new UnsafeWorkspacePathError(
+				`${relative(workspaceDir, path)} is a symlink that leads nowhere, so Codebay won't follow it`
+			);
+		}
+		throw err;
+	}
 	if (escapes(relative(realpathSync(workspaceDir), real))) {
 		throw new UnsafeWorkspacePathError(
 			`${relative(workspaceDir, path)} resolves outside the workspace (to ${real}), so Codebay won't follow it`

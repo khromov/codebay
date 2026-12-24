@@ -148,8 +148,8 @@ function composeKey(labels: Record<string, string> | undefined): string | null {
 
 /**
  * Covers a failed boot's unrecorded primary, compose sidecars and any other read-write bind of the
- * workspace, leaving `exceptId` to the caller; sidecars also match by label, since Docker Desktop
- * can report a bind's source in its own path form.
+ * workspace, leaving `exceptId` to the caller; sidecars also match by label, since a bind's source
+ * can be reported in Docker Desktop's own path form or hide behind a named volume.
  */
 export async function stopWorkspaceContainers(
 	workspacePath: string,
@@ -158,23 +158,29 @@ export async function stopWorkspaceContainers(
 	const docker = await getDocker();
 	const all = await docker.listContainers({ all: true });
 	const root = pathKey(workspacePath);
+	const inside = (path: string | undefined) => {
+		if (!path) return false;
+		const key = pathKey(path);
+		return key === root || key.startsWith(`${root}/`);
+	};
 	const ours = all.filter((c) => {
 		const folder = c.Labels?.[LOCAL_FOLDER];
 		return folder !== undefined && pathKey(folder) === root;
 	});
 	const projects = new Set(ours.map((c) => composeKey(c.Labels)));
 	projects.delete(null);
+	// Only the primary carries LOCAL_FOLDER, so once it is gone its sidecars are found by where they were composed.
+	const composedHere = (c: (typeof all)[number]) => inside(c.Labels?.[COMPOSE_WORKING_DIR]);
 	const bindsWorkspace = (c: (typeof all)[number]) =>
-		(c.Mounts ?? []).some((m) => {
-			if (m.Type !== 'bind' || !m.RW || !m.Source) return false;
-			const source = pathKey(m.Source);
-			return source === root || source.startsWith(`${root}/`);
-		});
+		(c.Mounts ?? []).some((m) => m.Type === 'bind' && m.RW && inside(m.Source));
 	const targets = all.filter(
 		(c) =>
 			c.Id !== exceptId &&
 			LIVE_STATES.has(c.State) &&
-			(ours.includes(c) || projects.has(composeKey(c.Labels)) || bindsWorkspace(c))
+			(ours.includes(c) ||
+				projects.has(composeKey(c.Labels)) ||
+				composedHere(c) ||
+				bindsWorkspace(c))
 	);
 	const failed: string[] = [];
 	await Promise.all(

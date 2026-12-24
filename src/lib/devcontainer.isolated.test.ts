@@ -1929,6 +1929,27 @@ describe('manager-side workspace writes never follow a symlink out of the worksp
 		return join(dir, name);
 	};
 
+	test('skips the Terminal task and the git excludes when their folder is a link that leads nowhere', async () => {
+		symlinkSync(join(host, 'missing'), join(ws, '.vscode'));
+		mkdirSync(join(ws, '.git'));
+		symlinkSync(join(host, 'missing'), join(ws, '.git', 'info'));
+		const { skipped } = await writeOverrideConfig(ws, 8001);
+		expect(skipped).toEqual([
+			expect.stringMatching(/^the VS Code Terminal task: \.vscode is a symlink that leads nowhere/),
+			expect.stringMatching(/^the git excludes: .*info is a symlink that leads nowhere/)
+		]);
+		expectHostUntouched();
+	});
+
+	test('refuses a feature folder that is a link leading nowhere, naming it', async () => {
+		mkdirSync(devcontainer());
+		symlinkSync(join(host, 'missing'), devcontainer('codebay-tmux'));
+		await expect(writeOverrideConfig(ws, 8001)).rejects.toThrow(
+			'codebay-tmux is a symlink that leads nowhere'
+		);
+		expectHostUntouched();
+	});
+
 	test.each(LOCKFILES)(
 		'removes a symlink at the %s lockfile, which the CLI writes blindly',
 		async (form, name) => {
