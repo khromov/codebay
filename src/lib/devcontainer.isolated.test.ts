@@ -1402,10 +1402,14 @@ describe('manager-side workspace writes never follow a symlink out of the worksp
 		rmSync(host, { recursive: true, force: true });
 	});
 
+	// Windows has no POSIX mode bits and no FIFOs, though Git for Windows' `mkfifo` still exits 0 there.
+	const POSIX = process.platform !== 'win32';
+	const posixOnly = test.skipIf(!POSIX);
+
 	const devcontainer = (...p: string[]) => join(ws, '.devcontainer', ...p);
 	const expectHostUntouched = () => {
 		expect(readFileSync(victim(), 'utf8')).toBe(HOST_TEXT);
-		expect(statSync(victim()).mode & 0o777).toBe(0o600);
+		if (POSIX) expect(statSync(victim()).mode & 0o777).toBe(0o600);
 		expect(readdirSync(host)).toEqual(['victim']);
 	};
 
@@ -1433,7 +1437,7 @@ describe('manager-side workspace writes never follow a symlink out of the worksp
 		await writeOverrideConfig(ws, 8001, [], undefined, 'terminal');
 		expectHostUntouched();
 		expect(lstatSync(devcontainer('codebay-terminal.sh')).isFile()).toBe(true);
-		expect(statSync(devcontainer('codebay-terminal.sh')).mode & 0o777).toBe(0o755);
+		if (POSIX) expect(statSync(devcontainer('codebay-terminal.sh')).mode & 0o777).toBe(0o755);
 	});
 
 	test('refuses a .devcontainer directory that is a symlink out of the workspace', async () => {
@@ -1505,25 +1509,39 @@ describe('manager-side workspace writes never follow a symlink out of the worksp
 		expectHostUntouched();
 	});
 
-	test.each([
+	const LOCKFILES = [
 		['nested', 'devcontainer-lock.json'],
 		['flat', '.devcontainer-lock.json']
-	])(
-		'removes a symlink or FIFO at the %s lockfile, which the CLI writes blindly',
+	] as const;
+	/** Writes the project config of that form and answers where the CLI keeps its lockfile. */
+	const stageLockfileProject = (form: string, name: string): string => {
+		const dir = form === 'flat' ? ws : devcontainer();
+		if (form === 'flat') writeFileSync(join(ws, '.devcontainer.json'), '{"image":"x"}');
+		else {
+			mkdirSync(dir);
+			writeFileSync(join(dir, 'devcontainer.json'), '{"image":"x"}');
+		}
+		return join(dir, name);
+	};
+
+	test.each(LOCKFILES)(
+		'removes a symlink at the %s lockfile, which the CLI writes blindly',
 		async (form, name) => {
-			const dir = form === 'flat' ? ws : devcontainer();
-			if (form === 'flat') writeFileSync(join(ws, '.devcontainer.json'), '{"image":"x"}');
-			else {
-				mkdirSync(dir);
-				writeFileSync(join(dir, 'devcontainer.json'), '{"image":"x"}');
-			}
-			symlinkSync(victim(), join(dir, name));
+			const lockfile = stageLockfileProject(form, name);
+			symlinkSync(victim(), lockfile);
 			await writeOverrideConfig(ws, 8001);
-			expect(lstatSync(join(dir, name), { throwIfNoEntry: false })).toBeUndefined();
-			expect(Bun.spawnSync(['mkfifo', join(dir, name)]).exitCode).toBe(0);
-			await writeOverrideConfig(ws, 8001);
-			expect(lstatSync(join(dir, name), { throwIfNoEntry: false })).toBeUndefined();
+			expect(lstatSync(lockfile, { throwIfNoEntry: false })).toBeUndefined();
 			expectHostUntouched();
+		}
+	);
+
+	posixOnly.each(LOCKFILES)(
+		'removes a FIFO at the %s lockfile, which the CLI writes blindly',
+		async (form, name) => {
+			const lockfile = stageLockfileProject(form, name);
+			expect(Bun.spawnSync(['mkfifo', lockfile]).exitCode).toBe(0);
+			await writeOverrideConfig(ws, 8001);
+			expect(lstatSync(lockfile, { throwIfNoEntry: false })).toBeUndefined();
 		}
 	);
 
@@ -1544,7 +1562,7 @@ describe('manager-side workspace writes never follow a symlink out of the worksp
 		expect(() => validateProjectConfig(ws)).toThrow('too large');
 	});
 
-	test('refuses a FIFO project config rather than blocking on it', async () => {
+	posixOnly('refuses a FIFO project config rather than blocking on it', async () => {
 		mkdirSync(devcontainer());
 		expect(Bun.spawnSync(['mkfifo', devcontainer('devcontainer.json')]).exitCode).toBe(0);
 		await expect(writeOverrideConfig(ws, 8001)).rejects.toThrow('not a regular file');

@@ -30,8 +30,12 @@ describe('readGitBranch', () => {
 		expect(await readGitBranch(ws)).toBeNull();
 	});
 
-	test('answers null instead of hanging on a HEAD the sandbox replaced with a FIFO', async () => {
-		expect(Bun.spawnSync(['mkfifo', join(ws, '.git', 'HEAD')]).exitCode).toBe(0);
-		expect(await readGitBranch(ws)).toBeNull();
-	});
+	// Windows has no FIFOs, and Git for Windows' `mkfifo` exits 0 without one, so this would pass untested.
+	test.skipIf(process.platform === 'win32')(
+		'answers null instead of hanging on a HEAD the sandbox replaced with a FIFO',
+		async () => {
+			expect(Bun.spawnSync(['mkfifo', join(ws, '.git', 'HEAD')]).exitCode).toBe(0);
+			expect(await readGitBranch(ws)).toBeNull();
+		}
+	);
 });
