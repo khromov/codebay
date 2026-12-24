@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
-import { PUBLISH_HOST } from './config.server.ts';
+import { PUBLISH_HOST, TTYD_PORT } from './config.server.ts';
 import { setOption } from './db.server.ts';
 import {
 	CLAUDE_RESTORE_MOUNT,
@@ -91,10 +91,33 @@ describe('launchCommandFor', () => {
 		await writeOverrideConfig(dir, 8001, [], undefined, 'ide');
 		// Any `pgrep -f` pattern matching a code-server daemon also matches this launcher's own
 		// argv (it carries the nohup line), so a cmdline guard fires every time and the fallback
-		// launch never runs — leaving no recovery if the feature's entrypoint ever fails.
+		// launch never runs — and nothing else ever starts code-server.
 		expect(postStart()).toContain('(exec 3<>/dev/tcp/127.0.0.1/8080)');
 		expect(postStart()).not.toContain('pgrep -f');
 	});
+
+	// The launchers sit inside a double-quoted `bash -c`, so an outer-shell `$PWD` would splice the
+	// workspace path into the inner shell's source.
+	test.skipIf(process.platform === 'win32')(
+		'both launchers leave $PWD to the inner shell, so a hostile workspace path stays data',
+		() => {
+			const ws = join(dir, 'x"$(touch PWNED)`touch PWNED`y');
+			mkdirSync(ws);
+			const bin = join(dir, 'stub-bin');
+			mkdirSync(bin);
+			writeFileSync(join(bin, 'bash'), '#!/bin/sh\nprintf "%s" "$2" > "$OUT"\n', { mode: 0o755 });
+			for (const mode of ['ide', 'terminal'] as const) {
+				const out = join(dir, `${mode}-inner.sh`);
+				Bun.spawnSync([Bun.which('sh')!, '-c', launchCommandFor(mode)], {
+					cwd: ws,
+					env: { PATH: bin, OUT: out }
+				});
+				const inner = readFileSync(out, 'utf8');
+				expect(inner).toContain('"$PWD');
+				expect(inner).not.toContain('PWNED');
+			}
+		}
+	);
 
 	test('the IDE run-once marker has a single definition', async () => {
 		await writeOverrideConfig(dir, 8001, [], undefined, 'ide');
@@ -502,7 +525,294 @@ describe('writeOverrideConfig terminal task + settings', () => {
 		// Node rides the same default-only branch, so it isn't added either.
 		expect(features['ghcr.io/devcontainers/features/node:1']).toBeUndefined();
 		// code-server is still injected for project-supplied configs.
-		expect(features['ghcr.io/coder/devcontainer-features/code-server:1']).toBeDefined();
+		expect(features['./codebay-code-server']).toEqual({});
+	});
+});
+
+describe('writeOverrideConfig code-server feature', () => {
+	let dir: string;
+
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), 'codebay-cs-feature-'));
+	});
+	afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+	const featureDir = () => join(dir, '.devcontainer', 'codebay-code-server');
+	const readMerged = () =>
+		JSON.parse(readFileSync(join(dir, '.devcontainer', 'codebay.devcontainer.json'), 'utf8'));
+	const writeProjectConfig = (config: object) => {
+		mkdirSync(join(dir, '.devcontainer'), { recursive: true });
+		writeFileSync(join(dir, '.devcontainer', 'devcontainer.json'), JSON.stringify(config));
+	};
+
+	test('installs code-server from a local feature instead of the upstream one', async () => {
+		await writeOverrideConfig(dir, 8001);
+		const features = readMerged().features;
+		expect(features['./codebay-code-server']).toEqual({});
+		expect(Object.keys(features).some((k) => k.startsWith('ghcr.io/coder/'))).toBe(false);
+		const meta = JSON.parse(readFileSync(join(featureDir(), 'devcontainer-feature.json'), 'utf8'));
+		expect(meta.id).toBe('codebay-code-server');
+		// The upstream feature's dependency, which is what puts curl into a bare project image.
+		expect(meta.dependsOn).toEqual({ 'ghcr.io/devcontainers/features/common-utils:2': {} });
+		if (process.platform !== 'win32') {
+			expect(statSync(join(featureDir(), 'install.sh')).mode & 0o111).toBeGreaterThan(0);
+		}
+	});
+
+	// The CLI runs feature entrypoints one after another in PID 1, so one that never returns
+	// silently starves every later one — docker-in-docker's dockerd start among them.
+	test('no feature Codebay stages registers an entrypoint, in either mode', async () => {
+		writeProjectConfig({ image: 'ships/own:1' });
+		await writeOverrideConfig(dir, 8001, [], undefined, 'ide');
+		await writeOverrideConfig(dir, 8001, [], undefined, 'terminal');
+		const staged = ['codebay-code-server', 'codebay-tmux', 'codebay-ttyd', 'codebay-claude'];
+		for (const name of staged) {
+			const meta = JSON.parse(
+				readFileSync(join(dir, '.devcontainer', name, 'devcontainer-feature.json'), 'utf8')
+			);
+			expect(meta.entrypoint).toBeUndefined();
+		}
+	});
+
+	test("drops the project's own upstream code-server feature in any tag or digest form", async () => {
+		writeProjectConfig({
+			image: 'ships/own:1',
+			features: {
+				'ghcr.io/coder/devcontainer-features/code-server:1': { host: '127.0.0.1' },
+				'ghcr.io/coder/devcontainer-features/code-server:2': {},
+				'ghcr.io/coder/devcontainer-features/code-server@sha256:abc': {},
+				'ghcr.io/coder/devcontainer-features/code-server': {},
+				// The CLI lowercases ids, so this one builds (and blocks) just the same.
+				'GHCR.io/Coder/devcontainer-features/code-server:1': {},
+				// The deprecated GitHub-release shorthand.
+				'coder/devcontainer-features/code-server@v1': {},
+				// Mirrors, an explicit registry port, a vendored copy and the release tarball.
+				'registry.example.com/coder/devcontainer-features/code-server:1': {},
+				'docker.io/coder/devcontainer-features/code-server:1': {},
+				'ghcr.io:443/coder/devcontainer-features/code-server:1': {},
+				'./code-server': {},
+				'https://github.com/coder/devcontainer-features/releases/download/v1/devcontainer-feature-code-server.tgz':
+					{},
+				'ghcr.io/coder/devcontainer-features/code-server-extras:1': {},
+				'ghcr.io/example/features/vscode-server:1': {},
+				'ghcr.io/devcontainers/features/docker-in-docker:2': { moby: false }
+			}
+		});
+		await writeOverrideConfig(dir, 8001);
+		expect(Object.keys(readMerged().features).sort()).toEqual([
+			'./codebay-code-server',
+			'./codebay-tmux',
+			'ghcr.io/coder/devcontainer-features/code-server-extras:1',
+			'ghcr.io/devcontainers/features/docker-in-docker:2',
+			'ghcr.io/example/features/vscode-server:1'
+		]);
+		expect(readMerged().features['ghcr.io/devcontainers/features/docker-in-docker:2']).toEqual({
+			moby: false
+		});
+	});
+
+	test("carries the upstream version and extensions over, and names the options it can't", async () => {
+		writeProjectConfig({
+			image: 'ships/own:1',
+			features: {
+				'ghcr.io/coder/devcontainer-features/code-server:1': {
+					version: '4.90.0',
+					extensions: 'a.b,c.d',
+					host: '127.0.0.1',
+					port: 9000
+				}
+			}
+		});
+		const { notes } = await writeOverrideConfig(dir, 8001);
+		expect(readMerged().features['./codebay-code-server']).toEqual({
+			codeServerVersion: '4.90.0',
+			codeServerExtensions: 'a.b,c.d'
+		});
+		expect(notes).toEqual([
+			"Replaced ghcr.io/coder/devcontainer-features/code-server:1 with Codebay's own code-server install; ignored its options: host, port"
+		]);
+		const metadata = JSON.parse(
+			readFileSync(join(featureDir(), 'devcontainer-feature.json'), 'utf8')
+		);
+		expect(Object.keys(metadata.options)).toEqual(['codeServerVersion', 'codeServerExtensions']);
+	});
+
+	test('reads a bare string value as the version, per the features spec', async () => {
+		writeProjectConfig({
+			image: 'ships/own:1',
+			features: { 'ghcr.io/coder/devcontainer-features/code-server:1': '4.90.0' }
+		});
+		await writeOverrideConfig(dir, 8001);
+		expect(readMerged().features['./codebay-code-server']).toEqual({ codeServerVersion: '4.90.0' });
+	});
+
+	test("terminal mode leaves a project's own features alone", async () => {
+		writeProjectConfig({
+			image: 'ships/own:1',
+			features: { 'ghcr.io/coder/devcontainer-features/code-server:1': {} }
+		});
+		await writeOverrideConfig(dir, 8001, [], undefined, 'terminal');
+		expect(readMerged().features['ghcr.io/coder/devcontainer-features/code-server:1']).toEqual({});
+	});
+
+	test('references the feature relative to the flat and subfolder config forms', async () => {
+		writeFileSync(join(dir, '.devcontainer.json'), JSON.stringify({ image: 'debian' }));
+		await writeOverrideConfig(dir, 8001);
+		const flat = JSON.parse(readFileSync(join(dir, '.codebay.devcontainer.json'), 'utf8'));
+		expect(flat.features['./.devcontainer/codebay-code-server']).toEqual({});
+		expect(existsSync(join(featureDir(), 'install.sh'))).toBe(true);
+
+		rmSync(join(dir, '.devcontainer.json'));
+		mkdirSync(join(dir, '.devcontainer', 'app'), { recursive: true });
+		writeFileSync(
+			join(dir, '.devcontainer', 'app', 'devcontainer.json'),
+			JSON.stringify({ image: 'debian' })
+		);
+		await writeOverrideConfig(dir, 8001);
+		const nested = JSON.parse(
+			readFileSync(join(dir, '.devcontainer', 'app', 'codebay.devcontainer.json'), 'utf8')
+		);
+		expect(nested.features['./codebay-code-server']).toEqual({});
+		expect(existsSync(join(dir, '.devcontainer', 'app', 'codebay-code-server', 'install.sh'))).toBe(
+			true
+		);
+	});
+
+	test('keeps the staged feature out of git status, in both staging locations', async () => {
+		mkdirSync(join(dir, '.git'), { recursive: true });
+		await writeOverrideConfig(dir, 8001);
+		const text = readFileSync(join(dir, '.git', 'info', 'exclude'), 'utf8');
+		expect(text).toContain('/.devcontainer/codebay-code-server/');
+		expect(text).toContain('/.devcontainer/*/codebay-code-server/');
+	});
+
+	describe.skipIf(process.platform === 'win32')('install.sh', () => {
+		let bin: string;
+		let curlLog: string;
+
+		// Only stubs and the few real tools the script needs, so a code-server on this machine
+		// can't leak in and short-circuit the install.
+		beforeEach(async () => {
+			await writeOverrideConfig(dir, 8001);
+			bin = join(dir, 'bin');
+			curlLog = join(dir, 'curl.log');
+			mkdirSync(bin);
+			for (const tool of ['mktemp', 'rm', 'sh']) symlinkSync(Bun.which(tool)!, join(bin, tool));
+			writeFileSync(
+				join(bin, 'curl'),
+				'#!/bin/sh\necho "$*" >> "$CURL_LOG"\n[ -n "$CURL_FAIL" ] && exit 22\n' +
+					'while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\n' +
+					'printf "%s\\n" "$INSTALLER" > "$out"\n',
+				{ mode: 0o755 }
+			);
+		});
+
+		function runInstall(env: Record<string, string>) {
+			return Bun.spawnSync([Bun.which('sh')!, join(featureDir(), 'install.sh')], {
+				cwd: dir,
+				env: {
+					PATH: bin,
+					HOME: dir,
+					TMPDIR: dir,
+					XDG_CACHE_HOME: join(dir, 'cache'),
+					CURL_LOG: curlLog,
+					...env
+				},
+				stdout: 'pipe',
+				stderr: 'pipe'
+			});
+		}
+
+		test('installs via the official script, pointing its standalone fallback system-wide', () => {
+			const installer = `echo "$@" > "${join(dir, 'installer-args')}"; printf '#!/bin/sh\\n' > "${join(bin, 'code-server')}"; chmod +x "${join(bin, 'code-server')}"`;
+			symlinkSync(Bun.which('chmod')!, join(bin, 'chmod'));
+			mkdirSync(join(dir, 'cache', 'code-server'), { recursive: true });
+			const res = runInstall({ INSTALLER: installer });
+			expect(res.exitCode).toBe(0);
+			expect(readFileSync(curlLog, 'utf8')).toContain('https://code-server.dev/install.sh');
+			expect(readFileSync(join(dir, 'installer-args'), 'utf8').trim()).toBe('--prefix=/usr/local');
+			// The downloaded package would otherwise ship in the image layer.
+			expect(existsSync(join(dir, 'cache', 'code-server'))).toBe(false);
+		});
+
+		// The upstream feature always installed the latest release, upgrading an image's own copy.
+		test('still installs when the image already ships code-server', () => {
+			writeFileSync(join(bin, 'code-server'), '#!/bin/sh\n', { mode: 0o755 });
+			const res = runInstall({ INSTALLER: 'exit 0' });
+			expect(res.exitCode).toBe(0);
+			expect(readFileSync(curlLog, 'utf8')).toContain('https://code-server.dev/install.sh');
+		});
+
+		// Every variable install.sh reads before its own `unset` (or never unsets at all).
+		const installerEnv = [
+			'VERSION',
+			'OS',
+			'ARCH',
+			'DISTRO',
+			'EDGE',
+			'DRY_RUN',
+			'TRACE',
+			'RSH',
+			'RSH_ARGS',
+			'OPTIONAL',
+			'METHOD',
+			'YARN_PATH',
+			'BREW_PATH'
+		];
+
+		test("keeps the image's own env from steering the installer", () => {
+			const seen = join(dir, 'installer-env');
+			const installer = `printf '%s|' ${installerEnv.map((v) => `"$${v}"`).join(' ')} > "${seen}"; echo "$@" > "${join(dir, 'installer-args')}"; printf '#!/bin/sh\\n' > "${join(bin, 'code-server')}"; chmod +x "${join(bin, 'code-server')}"`;
+			symlinkSync(Bun.which('chmod')!, join(bin, 'chmod'));
+			const res = runInstall({
+				INSTALLER: installer,
+				...Object.fromEntries(installerEnv.map((v) => [v, 'image-value']))
+			});
+			expect(res.exitCode).toBe(0);
+			expect(readFileSync(seen, 'utf8')).toBe('|'.repeat(installerEnv.length));
+			expect(readFileSync(join(dir, 'installer-args'), 'utf8').trim()).toBe('--prefix=/usr/local');
+		});
+
+		test('pins a carried-over version and installs extensions as the remote user', () => {
+			const installer = `echo "$@" > "${join(dir, 'installer-args')}"; printf '#!/bin/sh\\n' > "${join(bin, 'code-server')}"; chmod +x "${join(bin, 'code-server')}"`;
+			symlinkSync(Bun.which('chmod')!, join(bin, 'chmod'));
+			const suLog = join(dir, 'su.log');
+			writeFileSync(join(bin, 'su'), `#!/bin/sh\necho "$*" >> "${suLog}"\n`, { mode: 0o755 });
+			const res = runInstall({
+				INSTALLER: installer,
+				CODESERVERVERSION: '4.90.0',
+				CODESERVEREXTENSIONS: 'a.b,c.d',
+				_REMOTE_USER: 'vscode'
+			});
+			expect(res.exitCode).toBe(0);
+			expect(readFileSync(join(dir, 'installer-args'), 'utf8').trim()).toBe(
+				'--prefix=/usr/local --version=4.90.0'
+			);
+			expect(readFileSync(suLog, 'utf8').trim().split('\n')).toEqual([
+				"vscode -c code-server --install-extension 'a.b'",
+				"vscode -c code-server --install-extension 'c.d'"
+			]);
+		});
+
+		// A firewalled build of an image that already ships code-server used to pass upstream, where
+		// `curl | sh` let a failed download fall through.
+		test("keeps the image's own code-server when the download fails", () => {
+			writeFileSync(join(bin, 'code-server'), '#!/bin/sh\n', { mode: 0o755 });
+			const res = runInstall({ CURL_FAIL: '1', INSTALLER: '' });
+			expect(res.exitCode).toBe(0);
+			expect(res.stderr.toString()).toContain("keeping the image's own");
+		});
+
+		test('fails the build when the download fails and there is no code-server to keep', () => {
+			const res = runInstall({ CURL_FAIL: '1', INSTALLER: '' });
+			expect(res.exitCode).not.toBe(0);
+		});
+
+		test('fails the build when the installer exits cleanly without installing anything', () => {
+			const res = runInstall({ INSTALLER: 'exit 0' });
+			expect(res.exitCode).not.toBe(0);
+			expect(res.stderr.toString()).toContain('code-server is not on PATH');
+		});
 	});
 });
 
@@ -699,6 +1009,25 @@ describe('writeOverrideConfig separate config file', () => {
 		expect(merged.postStartCommand).toBe(`npm run prep && ${launchCommandFor('ide')}`);
 		// The project's own feature survives the strip.
 		expect(merged.features['ghcr.io/devcontainers/features/go:1']).toEqual({});
+		// The legacy upstream feature must not come back with its blocking entrypoint.
+		expect(merged.features['ghcr.io/coder/devcontainer-features/code-server:1']).toBeUndefined();
+		expect(merged.features['./codebay-code-server']).toEqual({});
+	});
+
+	test('strips a committed codebay-code-server entry, which terminal mode never stages', async () => {
+		mkdirSync(join(dir, '.devcontainer'), { recursive: true });
+		writeFileSync(
+			join(dir, '.devcontainer', 'devcontainer.json'),
+			JSON.stringify({
+				image: 'ships/own:1',
+				features: { './codebay-tmux': {}, './codebay-code-server': {} }
+			})
+		);
+		await writeOverrideConfig(dir, 8001, [], undefined, 'terminal');
+		const merged = JSON.parse(
+			readFileSync(join(dir, '.devcontainer', 'codebay.devcontainer.json'), 'utf8')
+		);
+		expect(merged.features['./codebay-code-server']).toBeUndefined();
 	});
 
 	test('a legacy canonical whose postStartCommand is only the launcher loses it entirely', async () => {
@@ -823,9 +1152,10 @@ describe('writeOverrideConfig terminal mode', () => {
 	test('swaps code-server for the ttyd feature, keeping tmux', async () => {
 		await writeOverrideConfig(dir, 8001, [], undefined, 'terminal');
 		const features = readDevcontainer().features;
-		expect(features['ghcr.io/coder/devcontainer-features/code-server:1']).toBeUndefined();
+		expect(features['./codebay-code-server']).toBeUndefined();
 		expect(features['./codebay-ttyd']).toEqual({});
 		expect(features['./codebay-tmux']).toEqual({});
+		expect(existsSync(join(dir, '.devcontainer', 'codebay-code-server'))).toBe(false);
 	});
 
 	test('maps the host port to ttyd (7681), not code-server (8080)', async () => {
@@ -860,13 +1190,13 @@ describe('writeOverrideConfig terminal mode', () => {
 		expect(cmd).toContain('command -v ttyd >/dev/null 2>&1 || exit 0');
 	});
 
-	test('guards the ttyd launch by process name, not by a self-matching cmdline pattern', async () => {
+	test('guards the ttyd launch by its port, not by the process list', async () => {
 		await writeOverrideConfig(dir, 8001, [], undefined, 'terminal');
 		const cmd = readDevcontainer().postStartCommand as string;
-		expect(cmd).toContain('pgrep -x ttyd');
-		// `pgrep -f` matches the launch shell's own cmdline, so the guard would fire every time
-		// and ttyd would never start (nothing ever listening on 7681).
-		expect(cmd).not.toContain('pgrep -f');
+		expect(cmd).toContain(`/dev/tcp/127.0.0.1/${TTYD_PORT}`);
+		// `pgrep -x` matches any process named ttyd and `pgrep -f` the launch shell's own cmdline,
+		// so either could skip the launch with nothing listening on 7681.
+		expect(cmd).not.toContain('pgrep');
 	});
 
 	test('the launcher runs claude under tmux and waits on the injections sentinel', async () => {
@@ -936,7 +1266,7 @@ describe('writeOverrideConfig terminal mode', () => {
 		expect(meta.id).toBe('codebay-ttyd');
 		const install = readFileSync(join(dir, '.devcontainer', 'codebay-ttyd', 'install.sh'), 'utf8');
 		expect(install.startsWith('#!/bin/sh\n')).toBe(true);
-		expect(install).toContain('command -v ttyd');
+		expect(install).toContain('ttyd --version');
 		expect(install.trimEnd().endsWith('exit 0')).toBe(true);
 	});
 
@@ -1381,6 +1711,76 @@ describe('the effort the auto-launched claude starts at', () => {
 	});
 });
 
+describe("the terminal launcher's already-running guard", () => {
+	let dir: string;
+	let launched: string;
+
+	// `--version` parks so it overlaps the launcher, like a health check's probe can; the marker goes
+	// through `mv` so the poll below never reads it half-written.
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), 'codebay-ttyd-guard-'));
+		launched = join(dir, 'launched');
+		mkdirSync(join(dir, 'bin'));
+		writeFileSync(
+			join(dir, 'bin', 'ttyd'),
+			`#!/bin/sh\nif [ "$1" = --version ]; then read -r _; exit 0; fi\nprintf '%s' "$*" > '${launched}.tmp' && mv '${launched}.tmp' '${launched}'\n`,
+			{ mode: 0o755 }
+		);
+	});
+	afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+	// Rehomed onto a scratch port and log so a host that serves its own ttyd on 7681 (a
+	// terminal-mode sandbox running this suite) can't decide the outcome.
+	async function runLauncher(port: number, waitMs: number): Promise<string | null> {
+		const cmd = launchCommandFor('terminal')
+			.replaceAll(String(TTYD_PORT), String(port))
+			.replaceAll('/tmp/ttyd.log', join(dir, 'ttyd.log'));
+		const proc = Bun.spawn(['sh', '-c', cmd], {
+			cwd: dir,
+			env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` },
+			stdout: 'pipe'
+		});
+		// The guarded list runs backgrounded and holds this pipe until it exits or hands off to nohup.
+		await new Response(proc.stdout).text();
+		expect(await proc.exited).toBe(0);
+		const deadline = Date.now() + waitMs;
+		while (!existsSync(launched) && Date.now() < deadline) await Bun.sleep(20);
+		return existsSync(launched) ? readFileSync(launched, 'utf8') : null;
+	}
+
+	async function freePort(): Promise<number> {
+		const probe = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+		const { port } = probe;
+		probe.stop(true);
+		return port;
+	}
+
+	test.skipIf(process.platform === 'win32')(
+		'starts the surface even while an unrelated process named ttyd is running',
+		async () => {
+			const stray = Bun.spawn([join(dir, 'bin', 'ttyd'), '--version'], { stdin: 'pipe' });
+			try {
+				const port = await freePort();
+				expect(await runLauncher(port, 3000)).toStartWith(`--port ${port} --writable`);
+			} finally {
+				stray.kill();
+			}
+		}
+	);
+
+	test.skipIf(process.platform === 'win32')(
+		'does not start a second ttyd while the surface port is already served',
+		async () => {
+			const surface = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
+			try {
+				expect(await runLauncher(surface.port, 500)).toBeNull();
+			} finally {
+				surface.stop(true);
+			}
+		}
+	);
+});
+
 /**
  * The workspace is bind-mounted read-write into the sandbox, so anything in it may be a symlink the
  * container planted. `host` stands in for the rest of the Codebay host's filesystem.
@@ -1417,6 +1817,11 @@ describe('manager-side workspace writes never follow a symlink out of the worksp
 		['the nested merged config', ['.devcontainer', 'codebay.devcontainer.json'], 'nested'],
 		['the flat merged config', ['.codebay.devcontainer.json'], 'flat'],
 		['a staged feature script', ['.devcontainer', 'codebay-tmux', 'install.sh'], 'nested'],
+		[
+			'the staged code-server feature script',
+			['.devcontainer', 'codebay-code-server', 'install.sh'],
+			'nested'
+		],
 		['the code-server settings', ['.devcontainer', 'code-server-settings.json'], 'nested']
 	])('replaces a symlink planted at %s instead of writing through it', async (_, rel, form) => {
 		if (form === 'flat') writeFileSync(join(ws, '.devcontainer.json'), '{"image":"x"}');

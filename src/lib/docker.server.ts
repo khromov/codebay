@@ -45,6 +45,16 @@ export async function isRunning(containerId: string): Promise<boolean> {
 	}
 }
 
+/** A running container's `State.StartedAt`, which changes on every start — including ones Codebay didn't perform. */
+export async function runningSince(containerId: string): Promise<string | null> {
+	try {
+		const info = await (await getDocker()).getContainer(containerId).inspect();
+		return info.State?.Running === true ? (info.State.StartedAt ?? '') : null;
+	} catch {
+		return null; // missing container (404) or daemon unreachable
+	}
+}
+
 /** Reads Docker's live binding table, so it reflects what's actually exposed. */
 export async function publishedContainerPorts(containerId: string): Promise<number[]> {
 	let ports: Record<string, { HostPort?: string }[] | null>;

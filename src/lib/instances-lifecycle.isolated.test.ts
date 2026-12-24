@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import {
+	deleteFolderHistory,
 	deleteInstanceRow,
 	getInstance,
 	insertInstance,
@@ -12,6 +13,7 @@ import {
 	type InstanceRow
 } from './db.server.ts';
 import {
+	createInstance,
 	deleteInstance,
 	invalidateSecretValues,
 	listInstances,
@@ -24,6 +26,7 @@ import {
 	subscribeLogs
 } from './instances.server.ts';
 import { avatars } from '../avatars/index.ts';
+import { claudeMirrorDir, INSTANCES_DIR } from './config.server.ts';
 
 /**
  * `getDocker()` resolves a client pinned to `globalThis.__codebayDocker`; seeding that slot
@@ -150,8 +153,8 @@ describe('relaunchSurface', () => {
 	test('clears the IDE run-once marker even when code-server is already back up', async () => {
 		stubSurface(true);
 		const calls = fakeDocker();
-		// The code-server feature's entrypoint restarts the daemon on its own, but the marker
-		// still has to go or the folderOpen Claude terminal never reopens.
+		// Even when something already brought code-server back, the marker still has to go or
+		// the folderOpen Claude terminal never reopens.
 		await relaunchSurface(seed({ mode: 'ide' }));
 
 		expect(calls.execs).toHaveLength(1);
@@ -286,6 +289,59 @@ describe('listInstances orphan recovery', () => {
 		// Its injections will never finish, so the in-container wait must not sit out its full bound.
 		await until(() => calls.execs.some((c) => scriptOf(c).includes('.codebay-injections-done')));
 		deleteInstanceRow(row.id);
+	});
+});
+
+describe('createInstance', () => {
+	let project: string;
+	const created: InstanceRow[] = [];
+	beforeEach(() => {
+		// allocatePort asks Docker for published ports, and a failed boot triggers a reconcile.
+		g.__codebayDocker = Promise.resolve({
+			listContainers: async () => [],
+			getContainer: () => ({ inspect: async () => ({ State: { Running: false } }) })
+		});
+		project = mkdtempSync(join(tmpdir(), 'codebay-create-'));
+	});
+	afterEach(() => {
+		for (const row of created.splice(0)) {
+			deleteInstanceRow(row.id);
+			deleteFolderHistory(row.source_path);
+			rmSync(join(INSTANCES_DIR, row.id), { recursive: true, force: true });
+		}
+		rmSync(project, { recursive: true, force: true });
+	});
+
+	/** The config is unparseable, so the boot copies the folder, then fails before `devcontainer up`. */
+	async function bootFrom(dir: string, source = dir): Promise<InstanceRow> {
+		mkdirSync(join(dir, 'child'), { recursive: true });
+		writeFileSync(join(dir, 'marker.txt'), 'x');
+		mkdirSync(join(dir, '.devcontainer'));
+		writeFileSync(join(dir, '.devcontainer', 'devcontainer.json'), '{');
+		const row = await createInstance(source);
+		created.push(row);
+		await until(() => getInstance(row.id)?.status === 'error', 400);
+		return row;
+	}
+
+	// Strings, not join(), which would normalise the dots away before createInstance sees them.
+	test.each(['/child/..', '/.'])(
+		'a source ending in %j still gets its own per-instance folder',
+		async (suffix) => {
+			const row = await bootFrom(project, `${project}${suffix}`);
+			expect(dirname(row.workspace_path)).toBe(join(INSTANCES_DIR, row.id));
+			expect(basename(row.workspace_path)).toBe(basename(project));
+			expect(existsSync(join(row.workspace_path, 'marker.txt'))).toBe(true);
+			expect(existsSync(join(INSTANCES_DIR, 'marker.txt'))).toBe(false);
+		}
+	);
+
+	test('a folder named like the history mirror gets a working copy beside it, not on it', async () => {
+		const row = await bootFrom(join(project, 'Claude'));
+		expect(row.name).toBe('Claude');
+		expect(dirname(row.workspace_path)).toBe(join(INSTANCES_DIR, row.id));
+		expect(row.workspace_path.toLowerCase()).not.toBe(claudeMirrorDir(row.id).toLowerCase());
+		expect(existsSync(join(row.workspace_path, 'marker.txt'))).toBe(true);
 	});
 });
 

@@ -1,4 +1,16 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+	closeSync,
+	constants,
+	existsSync,
+	fstatSync,
+	ftruncateSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readSync,
+	writeFileSync,
+	writeSync
+} from 'node:fs';
 import { open, unlink, type FileHandle } from 'node:fs/promises';
 import { basename, join, posix, resolve, sep } from 'node:path';
 import { Mochi, apiError, json, type MochiRouteValue } from 'mochi-framework';
@@ -84,9 +96,50 @@ function seedInboxGitignore(inbox: string): void {
 		} catch (err) {
 			if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
 		}
-	} else if (st.isFile() && readFileSync(path, 'utf8') === LEGACY_INBOX_GITIGNORE) {
-		writeFileSync(path, INBOX_GITIGNORE);
+	} else if (st.isFile() && st.size === LEGACY_INBOX_GITIGNORE.length) {
+		// Size-gated, so a custom (maybe read-only) .gitignore is never opened for writing.
+		repairLegacyGitignore(path);
 	}
+}
+
+/**
+ * Checked and rewritten through one fd, since the container can swap the file for a symlink, FIFO or
+ * device node between the `lstat` above and any later open by path.
+ */
+function repairLegacyGitignore(path: string): void {
+	const fd = openSync(path, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		const buf = Buffer.alloc(LEGACY_INBOX_GITIGNORE.length + 1);
+		const read = fstatSync(fd).isFile() ? readSync(fd, buf, 0, buf.length, 0) : 0;
+		if (buf.toString('utf8', 0, read) !== LEGACY_INBOX_GITIGNORE) return;
+		ftruncateSync(fd, 0);
+		writeSync(fd, INBOX_GITIGNORE, 0);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** Linux only: `/proc/self/fd/<n>/name` resolves through the open fd rather than re-walking a path. */
+const FD_DIR = '/proc/self/fd';
+const canPinDir = existsSync(FD_DIR);
+
+/**
+ * The inbox is container-writable, so a path checked once can be a symlink by the next syscall; on
+ * Linux every later write goes through the returned `dir`, which stays on the directory checked here.
+ */
+function pinInbox(inbox: string): { dir: string; release: () => void } {
+	if (!canPinDir) return { dir: inbox, release: () => {} };
+	let fd: number;
+	try {
+		fd = openSync(inbox, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === 'ELOOP' || code === 'ENOTDIR') {
+			throw new Error(`${INBOX_DIR} is not a directory`, { cause: err });
+		}
+		throw err;
+	}
+	return { dir: `${FD_DIR}/${fd}`, release: () => closeSync(fd) };
 }
 
 export interface SavedUpload {
@@ -110,34 +163,39 @@ export async function saveUpload(
 	const st = lstatSync(inbox, { throwIfNoEntry: false });
 	if (st && !st.isDirectory()) throw new Error(`${INBOX_DIR} is not a directory`);
 	mkdirSync(inbox, { recursive: true });
-	seedInboxGitignore(inbox);
-	const safe = safeUploadName(rawName);
-	if (!resolve(inbox, safe).startsWith(inbox + sep)) throw new Error('invalid file name'); // belt and braces
-	const { name, path: dest, file } = await openUnique(inbox, safe);
-	// Streamed to disk chunk by chunk, so the body never has to fit in memory.
-	let written = 0;
+	const pinned = pinInbox(inbox);
 	try {
-		const stream = body instanceof Blob ? body.stream() : body;
-		for await (const chunk of stream) {
-			for (let off = 0; off < chunk.byteLength;) {
-				off += (await file.write(chunk, off)).bytesWritten;
+		seedInboxGitignore(pinned.dir);
+		const safe = safeUploadName(rawName);
+		if (!resolve(inbox, safe).startsWith(inbox + sep)) throw new Error('invalid file name'); // belt and braces
+		const { name, path: dest, file } = await openUnique(pinned.dir, safe);
+		// Streamed to disk chunk by chunk, so the body never has to fit in memory.
+		let written = 0;
+		try {
+			const stream = body instanceof Blob ? body.stream() : body;
+			for await (const chunk of stream) {
+				for (let off = 0; off < chunk.byteLength;) {
+					off += (await file.write(chunk, off)).bytesWritten;
+				}
+				written += chunk.byteLength;
 			}
-			written += chunk.byteLength;
+		} catch (err) {
+			// An aborted or over-cap body would otherwise leave a truncated file that looks complete.
+			await file.close();
+			await unlink(dest);
+			throw err;
 		}
-	} catch (err) {
-		// An aborted or over-cap body would otherwise leave a truncated file that looks complete.
 		await file.close();
-		await unlink(dest);
-		throw err;
+		return {
+			name,
+			hostPath: join(inbox, name),
+			bytes: written,
+			// posix.join, never `join` — the container path is POSIX even when the host is Windows.
+			containerPath: posix.join(row.remote_workspace_folder, INBOX_DIR, name)
+		};
+	} finally {
+		pinned.release();
 	}
-	await file.close();
-	return {
-		name,
-		hostPath: dest,
-		bytes: written,
-		// posix.join, never `join` — the container path is POSIX even when the host is Windows.
-		containerPath: posix.join(row.remote_workspace_folder, INBOX_DIR, name)
-	};
 }
 
 /**

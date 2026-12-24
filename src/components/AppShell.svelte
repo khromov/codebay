@@ -178,6 +178,8 @@
 	// `running` only means the container is up; mounting before code-server binds its
 	// port renders the proxy's 503. Sticky, so a later probe blip can't tear down a live editor.
 	const everReady = new SvelteSet<string>();
+	// The monitor gave up relaunching a crash-looping surface; a mounted iframe would otherwise just spin.
+	const crashLooping = new SvelteSet<string>();
 
 	// Kept separate from `everReady` so that stays an honest record of what the probe reported.
 	const forced = new SvelteSet<string>();
@@ -380,6 +382,8 @@
 					const inst = instances.find((i) => i.id === msg.data.id);
 					if (msg.data.health.codeServerAccessible && inst?.status === 'running')
 						everReady.add(msg.data.id);
+					if (msg.data.health.surfaceGaveUp) crashLooping.add(msg.data.id);
+					else crashLooping.delete(msg.data.id);
 					return;
 				}
 				if (msg.type !== 'instances') return;
@@ -387,6 +391,7 @@
 				// Re-arm the gate: a replaced container must prove code-server is up again.
 				const live = new Set(next.filter((i) => i.status === 'running').map((i) => i.id));
 				for (const id of [...everReady]) if (!live.has(id)) everReady.delete(id);
+				for (const id of [...crashLooping]) if (!live.has(id)) crashLooping.delete(id);
 				for (const id of [...forced]) if (!live.has(id)) forced.delete(id);
 				for (const id of [...loadedFrames]) if (!live.has(id)) loadedFrames.delete(id);
 				for (const id of [...stopping]) if (!live.has(id)) stopping.delete(id);
@@ -501,7 +506,9 @@
 					<!-- Two distinct waits: the health probe is unbounded and gets the override, the
 					     iframe's own `load` is bounded and gets a plain loader. The terminal has no
 					     `load` event, so once it's mountable its own "connecting…" covers the gap. -->
-					{#if !mountable(inst.id)}
+					{#if crashLooping.has(inst.id)}
+						<!-- The notice below says why; a loader would promise a surface that isn't coming. -->
+					{:else if !mountable(inst.id)}
 						<IdeLoader
 							mode={inst.mode}
 							stalledAfterMs={STALLED_AFTER_MS}
@@ -509,6 +516,12 @@
 						/>
 					{:else if inst.mode !== 'terminal' && !loadedFrames.has(inst.id)}
 						<IdeLoader />
+					{/if}
+					{#if crashLooping.has(inst.id)}
+						<div class="crash-loop" role="alert">
+							{inst.mode === 'terminal' ? 'The terminal' : 'code-server'} keeps crashing, so Codebay stopped
+							relaunching it. Restart the sandbox to try again.
+						</div>
 					{/if}
 					{#if dropping && inst.id === active && inst.mode === 'terminal'}
 						<DropZone ondrop={onDrop} />
@@ -555,6 +568,19 @@
 		/* An embedded document takes its prefers-color-scheme from the embedder, so without this
 		   Codebay's own light theme makes code-server's startup theme resolve light. */
 		color-scheme: dark;
+	}
+	.crash-loop {
+		position: absolute;
+		top: 12px;
+		left: 50%;
+		transform: translateX(-50%);
+		max-width: calc(100% - 24px);
+		padding: 8px 12px;
+		background: var(--warn-bg);
+		border: 1px solid var(--warn-line);
+		color: var(--warn-ink);
+		font-family: var(--font-mono);
+		font-size: 12px;
 	}
 	.empty {
 		position: absolute;
