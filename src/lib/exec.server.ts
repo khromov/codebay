@@ -85,7 +85,7 @@ function streamEnded(stream: NodeJS.ReadableStream, timeoutMs?: number): Promise
 export async function execInContainer(
 	target: ExecTarget,
 	opts: { script: string; stdin?: string; args?: string[]; capture?: boolean; timeoutMs?: number }
-): Promise<{ ok: boolean; stdout: string; error?: string }> {
+): Promise<{ ok: boolean; stdout: string; error?: string; timedOut?: boolean }> {
 	const user = target.remoteUser?.trim() || 'root';
 	const hasStdin = opts.stdin !== undefined;
 	const stdinBytes = hasStdin ? Buffer.byteLength(opts.stdin!, 'utf8') : 0;
@@ -122,7 +122,8 @@ export async function execInContainer(
 			return {
 				ok: false,
 				stdout: opts.capture ? out.text().trim() : '',
-				error: `timed out after ${opts.timeoutMs}ms`
+				error: `timed out after ${opts.timeoutMs}ms`,
+				timedOut: true
 			};
 		}
 

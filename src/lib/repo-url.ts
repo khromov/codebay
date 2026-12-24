@@ -9,7 +9,8 @@ export interface ParsedRepo {
 	cloneUrl: string;
 }
 
-const SEGMENT = /^[A-Za-z0-9._-]+$/;
+// All-dot names are no repo's, and as the clone folder they'd resolve onto the instance dir or above.
+const SEGMENT = /^(?!\.+$)[A-Za-z0-9._-]+$/;
 
 /** Null for anything unrecognized, which is how a local folder path is told apart from a URL. */
 export function parseRepoUrl(input: string): ParsedRepo | null {

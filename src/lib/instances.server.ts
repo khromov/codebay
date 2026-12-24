@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import {
 	claudeMirrorDir,
 	CODE_SERVER_PORT,
@@ -38,15 +38,16 @@ import {
 	dockerAvailable,
 	hostPortsInUse,
 	isRunning,
+	mayBeLive,
 	removeContainer,
 	removeContainerOnly,
 	removeImages,
 	removeOrphanedImages,
 	startContainer,
-	stopContainer
+	stopContainer,
+	stopWorkspaceContainers
 } from './docker.server.ts';
 import {
-	AGENT_RUN_MARKER,
 	ALLOW_INITIALIZE_COMMAND_SETTING,
 	copyWorkspace,
 	devcontainerCliAvailable,
@@ -74,12 +75,19 @@ import {
 } from '../container-injections/custom-env-vars.ts';
 import {
 	currentHealthSnapshots,
+	relaunchForStart,
 	stopHealthMonitor,
 	surfaceAccessible,
 	syncHealthMonitors
 } from './health.server.ts';
 import { runCapturePass, stopLogCapture, syncLogCapture } from './log-capture.server.ts';
-import { currentRunSummaries, runSummary, setRunChangeHook, stopRun } from './agent-runs.server.ts';
+import {
+	CLEAR_STALE_RUN_MARKER,
+	currentRunSummaries,
+	runSummary,
+	setRunChangeHook,
+	stopRun
+} from './agent-runs.server.ts';
 import { isHostPortBindable, pickBindablePort } from './ports.server.ts';
 import { pickAvatar, pickUniqueAvatar } from '../avatars/pick.server.ts';
 import { uploadEnabled } from './uploads.server.ts';
@@ -173,7 +181,7 @@ export function redactSecrets(text: string): string {
 	return text;
 }
 
-function appendLog(id: string, chunk: string): void {
+export function appendLog(id: string, chunk: string): void {
 	chunk = redactSecrets(chunk);
 	const state = live(id);
 	state.logs.push(chunk);
@@ -317,12 +325,45 @@ async function reconcileAndBroadcast(): Promise<void> {
 	await reconcilePreflight();
 }
 
+// A container holds its bridge token, so a hook in a loop must not stack one reconcile per request.
+const RECONCILE_GAP_MS = 250;
+// The Docker client has no timeout, so one wedged `inspect` must not hold every later push hostage.
+const RECONCILE_DEADLINE_MS = 10_000;
+let reconcileLoop: Promise<void> | null = null;
+let reconcileQueued = false;
+
 /**
  * Deliberately skips preflight: this fires on every attention-bridge ping, so
  * re-probing the CLI here would spawn a process per Claude tool-call boundary.
  */
 export function triggerReconcile(): void {
-	void reconcileInstances(true);
+	reconcileQueued = true;
+	reconcileLoop ??= (async () => {
+		try {
+			while (reconcileQueued) {
+				reconcileQueued = false;
+				let deadline: ReturnType<typeof setTimeout> | undefined;
+				try {
+					await Promise.race([
+						reconcileInstances(true),
+						new Promise((resolve) => (deadline = setTimeout(resolve, RECONCILE_DEADLINE_MS)))
+					]);
+				} catch (err) {
+					console.error('[reconcile] failed:', err);
+				} finally {
+					clearTimeout(deadline);
+				}
+				if (reconcileQueued) await Bun.sleep(RECONCILE_GAP_MS);
+			}
+		} finally {
+			reconcileLoop = null;
+		}
+	})();
+}
+
+/** Resolves once every queued reconcile has broadcast, so tests can wait without sleeping. */
+export function reconcileSettled(): Promise<void> {
+	return reconcileLoop ?? Promise.resolve();
 }
 
 export function streamOpen(ws: ServerWebSocket<unknown>): void {
@@ -454,7 +495,7 @@ async function seedDeclaredPorts(row: InstanceRow): Promise<void> {
 	}
 }
 
-const surfaceLabel = (mode: InstanceMode) =>
+export const surfaceLabel = (mode: InstanceMode) =>
 	mode === 'terminal' ? 'ttyd terminal' : 'code-server';
 
 /**
@@ -482,8 +523,40 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 	let containerId: string | null = null;
 	inFlight.add(row.id);
 	try {
+		validateProjectConfig(row.workspace_path);
+		// On a rebuild `devcontainer up --remove-existing-container` discards the old container's
+		// ~/.claude, so drain it first; a first boot has no container_id and skips straight past.
+		if (row.container_id) {
+			stopLogCapture(row.id);
+			await runCapturePass(row).catch(() => undefined);
+		}
+		await rescueHijackedPort(row);
+		// Writing the merged config with one of these still up would let it rewrite the file before
+		// the CLI reads it, so one that won't stop fails the boot instead.
+		const stuck = await stopWorkspaceContainers(row.workspace_path, row.container_id);
+		if (stuck.length) {
+			throw new Error(
+				`Could not stop container(s) ${stuck.join(', ')}, which can write to the workspace — stop them and rebuild`
+			);
+		}
+		// Removed before the merged config below is written, or its read-write workspace mount would let
+		// it rewrite that file before the CLI reads it. By ID, because the CLI's --remove-existing-container
+		// skips a container whose devcontainer.config_file label differs, which would keep the host port.
+		if (row.container_id && !(await removeContainerOnly(row.container_id))) {
+			// Only a live one can still rewrite the merged config; a dead leftover just risks the port.
+			if (await mayBeLive(row.container_id)) {
+				throw new Error(
+					`Could not remove the previous container (${row.container_id.slice(0, 12)}), which can still write to the workspace — remove it and rebuild`
+				);
+			}
+			appendLog(
+				row.id,
+				`⚠ Could not remove the previous container (${row.container_id.slice(0, 12)}) — if the boot fails on a busy port, remove it manually\n`
+			);
+		}
 		// Migrates instances created before the merged config moved to its own file — one-shot per
-		// instance, so a later rebuild can never claw back a config the user has since edited.
+		// instance, so a later rebuild can never claw back a config the user has since edited. Placed
+		// after the sweep above so no container can swap a path under its writes.
 		if (!row.config_migrated) {
 			const migrated = await restoreCanonicalConfig(row.workspace_path);
 			if (migrated === 'restored' || migrated === 'deleted') {
@@ -498,23 +571,6 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 				row.config_migrated = 1;
 			}
 		}
-		validateProjectConfig(row.workspace_path);
-		// On a rebuild `devcontainer up --remove-existing-container` discards the old container's
-		// ~/.claude, so drain it first; a first boot has no container_id and skips straight past.
-		if (row.container_id) {
-			stopLogCapture(row.id);
-			await runCapturePass(row).catch(() => undefined);
-		}
-		await rescueHijackedPort(row);
-		// Removed before the merged config below is written, or its read-write workspace mount would let
-		// it rewrite that file before the CLI reads it. By ID, because the CLI's --remove-existing-container
-		// skips a container whose devcontainer.config_file label differs, which would keep the host port.
-		if (row.container_id && !(await removeContainerOnly(row.container_id))) {
-			appendLog(
-				row.id,
-				`⚠ Could not remove the previous container (${row.container_id.slice(0, 12)}) — if the boot fails on a busy port, remove it manually\n`
-			);
-		}
 		const forwards = listForwards(row.id).map((f) => ({
 			container_port: f.container_port,
 			host_port: f.host_port
@@ -526,7 +582,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		const mirrorDir = claudeMirrorDir(row.id);
 		mkdirSync(mirrorDir, { recursive: true });
 		const allowInitializeCommand = initializeCommandAllowed();
-		const { imageSource, configPath, overrideConfigPath, initializeCommand } =
+		const { imageSource, configPath, overrideConfigPath, initializeCommand, skipped, notes } =
 			await writeOverrideConfig(
 				row.workspace_path,
 				row.host_port,
@@ -539,6 +595,8 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 				allowInitializeCommand
 			);
 		updateInstance(row.id, { image_source: imageSource });
+		for (const note of notes) appendLog(row.id, `${note}\n`);
+		for (const why of skipped) appendLog(row.id, `⚠ Skipped ${why}\n`);
 		if (initializeCommand !== undefined) {
 			const shown = JSON.stringify(initializeCommand);
 			appendLog(
@@ -617,7 +675,7 @@ async function provision(row: InstanceRow, opts: { noCache?: boolean } = {}): Pr
 		// postStartCommand ran before the injections above, and its launcher bails when the binary
 		// is missing — so a container whose build-time ttyd install failed got it too late to be
 		// started. No-ops (one accessibility probe) whenever postStart already brought the port up.
-		await relaunchSurface(row);
+		await relaunchForStart(row);
 
 		// Everything the instance needs is in place, so open it to the user: this is what lights up
 		// Open IDE/terminal, the proxy, and the health and log-capture monitors.
@@ -682,11 +740,15 @@ export async function createInstance(
 		await assertDir(source);
 	}
 	const id = crypto.randomUUID();
-	const folderName = parsedRepo?.repo || basename(source) || 'workspace';
+	// Resolved first, since `basename('/a/..')` is `..`, which `join` collapses onto the instances root.
+	const base = parsedRepo?.repo || basename(resolve(source)) || 'workspace';
+	// A sibling of the history mirror, so a `claude` folder (any case, for macOS) would *be* the mirror.
+	const folderName =
+		base.toLowerCase() === basename(claudeMirrorDir(id)) ? `${base}-workspace` : base;
 	const hostPort = await allocatePort();
 	const row: InstanceRow = {
 		id,
-		name: uniqueName(name?.trim() || folderName),
+		name: uniqueName(name?.trim() || base),
 		source_path: source,
 		workspace_path: join(INSTANCES_DIR, id, folderName),
 		host_port: hostPort,
@@ -723,7 +785,13 @@ export async function listInstances(): Promise<Instance[]> {
 			if (!row.container_id || !reconcilesFromDocker(row, inFlight)) return;
 			const running = await isRunning(row.container_id);
 			const next: InstanceStatus = running ? 'running' : 'stopped';
-			if (next !== row.status) {
+			// Re-read, since a rebuild may have claimed the row during the inspect and its `creating` must win.
+			const fresh = getInstance(row.id);
+			if (
+				next !== row.status &&
+				fresh?.status === row.status &&
+				fresh.container_id === row.container_id
+			) {
 				// Only reachable for a `creating` row whose boot died with the manager, and its
 				// injections will never finish — so stop the container-side launcher waiting on them.
 				if (row.status === 'creating') {
@@ -740,9 +808,11 @@ export async function listInstances(): Promise<Instance[]> {
 			branches.set(row.id, await readGitBranch(row.workspace_path));
 		})
 	);
-	// Reconcile is the only place that knows the current running set.
-	syncHealthMonitors(rows);
-	syncLogCapture(rows);
+	// Re-read rather than reuse `rows`: a list that predates a row turning running (another reconcile
+	// can finish in between) would stop the monitor that reconcile just started.
+	const current = allInstances();
+	syncHealthMonitors(current);
+	syncLogCapture(current);
 	// Distinguishes a forward that's live from one still pending a rebuild.
 	const openPorts = new Map<string, Set<number>>();
 	for (const { id, health } of currentHealthSnapshots()) {
@@ -763,7 +833,7 @@ export async function listInstances(): Promise<Instance[]> {
 		});
 		forwards.set(f.instance_id, list);
 	}
-	return rows.map((row) => ({
+	return current.map((row) => ({
 		...sanitizeInstance(row),
 		// Resolve legacy null rows to their hashed sprite here so the client only sees an
 		// unresolvable name when a persisted sprite was actually removed from the catalog.
@@ -846,7 +916,7 @@ export function rebuildInstance(id: string, opts: { noCache?: boolean } = {}): I
 	// The rebuild replaces the container the run's detached process lives in, so it can never
 	// report back — fail it now rather than leaving the poller to time it out.
 	void cancelActiveRun(id, 'the sandbox was rebuilt');
-	// Claimed before the broadcast below, which reconciles synchronously: an unclaimed `creating`
+	// Claimed before the broadcast below, which can reconcile synchronously: an unclaimed `creating`
 	// row reads as orphaned, and reconcile would flip it straight back off `creating`.
 	inFlight.add(id);
 	updateInstance(id, { status: 'creating', error: null });
@@ -880,26 +950,43 @@ function quote(value: string): string {
 	return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
+/** Long enough for the blocking extension-install option, which runs inside the launcher. */
+const RELAUNCH_TIMEOUT_MS = 10 * 60_000;
+
+/** Printed by a crash relaunch that found the surface hung rather than gone. */
+const PORT_HELD = 'codebay-port-held';
+
 /**
- * `postStartCommand` is a devcontainer-CLI lifecycle hook, not a container entrypoint, so a plain
- * `docker start` never re-runs it and the ttyd daemon it backgrounded is gone. IDE mode only
- * survives because the code-server feature ships an entrypoint of its own; ttyd has no equivalent.
- * Both launchers are guarded (ttyd by process name, code-server by its port), so re-running one
- * against a healthy container is a no-op.
+ * A plain `docker start` never re-runs `postStartCommand` and neither surface has an entrypoint of
+ * its own, so this is what brings either back. `failed` means the launcher never ran, so a caller
+ * knows a retry can't start a second copy beside one still installing.
  */
-export async function relaunchSurface(row: InstanceRow): Promise<void> {
-	if (!row.container_id) return;
+export async function relaunchSurface(
+	row: InstanceRow,
+	opts: { onlyIfDown?: boolean } = {}
+): Promise<'up' | 'ran' | 'failed'> {
+	if (!row.container_id) return 'failed';
+	const up = await surfaceAccessible(row.host_port);
+	if (opts.onlyIfDown && up) return 'up';
 
 	// No run survives a container restart, but its marker does when the container was stopped out
 	// from under it — left in place, every launcher would keep opening a plain shell instead of Claude.
-	const steps: string[] = [`rm -f "$HOME/${AGENT_RUN_MARKER}"`];
+	const steps: string[] = [CLEAR_STALE_RUN_MARKER];
 	// The folderOpen task's run-once gate is meant to span one container run, but the marker file
 	// outlives it — left in place, a restarted IDE container never reopens the Claude terminal.
-	if (row.mode !== 'terminal') steps.push(`rm -f "$HOME/${TERMINAL_LAUNCHED_MARKER}"`);
-	// code-server comes back on its own (its feature ships a container entrypoint), so only launch
-	// a surface that is actually down rather than racing the entrypoint for the port.
-	if (!(await surfaceAccessible(row.host_port))) steps.push(launchCommandFor(row.mode));
-	if (!steps.length) return;
+	const marker = row.mode === 'terminal' ? [] : [`rm -f "$HOME/${TERMINAL_LAUNCHED_MARKER}"`];
+	if (opts.onlyIfDown) {
+		// A hung surface still holds its port and its terminals are alive, so it keeps its marker too.
+		const port = row.mode === 'terminal' ? TTYD_PORT : CODE_SERVER_PORT;
+		const relaunch = [...marker, launchCommandFor(row.mode)].join('; ');
+		steps.push(
+			`if (exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null; then echo ${PORT_HELD}; else ${relaunch}; fi`
+		);
+	} else {
+		steps.push(...marker);
+		// Only launch a surface that is actually down, so a healthy one never gets a second daemon.
+		if (!up) steps.push(launchCommandFor(row.mode));
+	}
 
 	// Both launchers resolve paths off `$PWD`, which under postStartCommand is the workspace
 	// folder; an exec only inherits the image's WorkingDir, so re-establish it explicitly.
@@ -908,11 +995,19 @@ export async function relaunchSurface(row: InstanceRow): Promise<void> {
 		: '';
 	const res = await execInContainer(
 		{ containerId: row.container_id, remoteUser: row.remote_user },
-		{ script: cd + steps.join('; ') }
+		{ script: cd + steps.join('; '), timeoutMs: RELAUNCH_TIMEOUT_MS, capture: opts.onlyIfDown }
 	);
 	if (!res.ok) {
 		appendLog(row.id, `⚠ Could not relaunch ${surfaceLabel(row.mode)}: ${res.error}\n`);
 	}
+	if (res.stdout.includes(PORT_HELD)) {
+		appendLog(
+			row.id,
+			`⚠ ${surfaceLabel(row.mode)} isn't answering but still holds its port, so it was left running\n`
+		);
+	}
+	if (up) return 'up';
+	return res.ok || res.timedOut === true ? 'ran' : 'failed';
 }
 
 export async function startInstance(id: string): Promise<InstanceRow> {
@@ -921,7 +1016,7 @@ export async function startInstance(id: string): Promise<InstanceRow> {
 	if (!row.container_id) throw new Error('Instance has no container yet');
 	const ok = await startContainer(row.container_id);
 	// Awaited so the first health tick after the reconcile below already sees a listening port.
-	if (ok) await relaunchSurface(row);
+	if (ok) await relaunchForStart(row);
 	updateInstance(id, {
 		status: ok ? 'running' : 'error',
 		error: ok ? null : 'Failed to start container'

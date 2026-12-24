@@ -135,6 +135,8 @@ export interface InstanceHealth {
 	injections: { id: string; label: string; ok: boolean }[];
 	openPorts: number[];
 	checkedAt: number;
+	/** The surface kept crashing within this container start and the monitor stopped relaunching it. */
+	surfaceGaveUp?: boolean;
 }
 
 export interface AuthProvider {

@@ -6,7 +6,8 @@ import {
 	removeContainer,
 	removeContainerOnly,
 	removeImages,
-	removeOrphanedImages
+	removeOrphanedImages,
+	stopWorkspaceContainers
 } from './docker.server.ts';
 
 /**
@@ -323,5 +324,38 @@ describe('removeOrphanedImages', () => {
 		];
 		expect(await removeOrphanedImages(stale)).toEqual([]);
 		expect(removed).toEqual(['sha256:old']);
+	});
+});
+
+describe('stopWorkspaceContainers', () => {
+	afterEach(() => {
+		g.__codebayDocker = undefined;
+	});
+
+	const ws = '/data/instances/abc/ws';
+	/** A sidecar whose only mount is how a named volume bound onto the workspace is listed. */
+	const sidecar = (id: string, workingDir: string) => ({
+		Id: id,
+		State: 'running',
+		Labels: {
+			'com.docker.compose.project': 'ws_devcontainer',
+			'com.docker.compose.project.working_dir': workingDir
+		},
+		Mounts: [{ Type: 'volume', Name: 'v', Source: '/var/lib/docker/volumes/v/_data', RW: true }]
+	});
+
+	test('stops a compose sidecar by its working dir once the primary is gone', async () => {
+		const stopped: string[] = [];
+		g.__codebayDocker = Promise.resolve({
+			listContainers: async () => [
+				sidecar('composed-in-subfolder', `${ws}/.devcontainer`),
+				sidecar('composed-at-root', ws),
+				sidecar('other-instance', '/data/instances/xyz/ws/.devcontainer'),
+				sidecar('prefix-sibling', `${ws}-other/.devcontainer`)
+			],
+			getContainer: (id: string) => ({ stop: async () => void stopped.push(id) })
+		});
+		expect(await stopWorkspaceContainers(ws, null)).toEqual([]);
+		expect(stopped.sort()).toEqual(['composed-at-root', 'composed-in-subfolder']);
 	});
 });
