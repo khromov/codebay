@@ -486,6 +486,8 @@ export async function copyWorkspace(
 	await cp(source, dest, {
 		recursive: true,
 		dereference,
+		// Otherwise cp rewrites each relative link as an absolute one back into the source folder.
+		verbatimSymlinks: !dereference,
 		filter: (src) => {
 			if (ignore.has(basename(src))) return false;
 			// Counted in the filter because cp offers no per-entry hook once the walk is underway.

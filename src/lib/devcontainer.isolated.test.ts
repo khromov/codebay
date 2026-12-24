@@ -7,6 +7,7 @@ import {
 	writeFileSync,
 	readFileSync,
 	readdirSync,
+	readlinkSync,
 	existsSync,
 	lstatSync,
 	statSync,
@@ -1686,6 +1687,24 @@ describe('copyWorkspace', () => {
 
 			expect(dereferencedSymlinks).toBe(0);
 			expect(lstatSync(join(dest, 'link.txt')).isSymbolicLink()).toBe(true);
+		}
+	);
+
+	test.skipIf(process.platform === 'win32')(
+		'keeps a relative symlink relative, so a config linked inside the project boots from the copy',
+		async () => {
+			const link = join('..', 'common', 'devcontainer.json');
+			mkdirSync(join(source, 'common'));
+			mkdirSync(join(source, '.devcontainer'));
+			writeFileSync(join(source, 'common', 'devcontainer.json'), '{"image":"ships/own:1"}');
+			symlinkSync(link, join(source, '.devcontainer', 'devcontainer.json'));
+
+			await copyWorkspace(source, dest, new Set(), false);
+
+			expect(readlinkSync(join(dest, '.devcontainer', 'devcontainer.json'))).toBe(link);
+			await writeOverrideConfig(dest, 8001);
+			const merged = readFileSync(join(dest, '.devcontainer', 'codebay.devcontainer.json'), 'utf8');
+			expect(JSON.parse(merged).image).toBe('ships/own:1');
 		}
 	);
 });
